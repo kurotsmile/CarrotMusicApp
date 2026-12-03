@@ -96,6 +96,16 @@ Account/profile uses CarrotMusic session endpoints beside `api.php`:
 - Use `playAt()` / `playPlaylistCurrent()` in `MainActivity` to start playback so media metadata, notification, and lock-screen playback stay consistent.
 - If API menu items have no avatar, render the matching local icon from `app/src/main/res/drawable/`.
 
+## UI localization workflow
+
+- User-facing static UI text belongs to the HeartbeatPlay app label catalog at `/Volumes/htdocs/CarrotMusic/app-ui-labels.json` and uses the `music_app.*` key prefix.
+- When adding, renaming, or removing a static UI label, update the manifest in the same task. Keep `full_snapshot: true`; removed keys disappear from the manifest and become `unused` after the next manifest sync instead of being deleted.
+- Render cataloged static labels through `UiLabelManager`/`tr(...)`. Do not apply translation lookup to dynamic song, artist, album, genre, lyrics, country, or user content.
+- Renaming a key requires an explicit migration/alias plan so existing translations are not silently lost.
+- The matching server bundle is `action=app_labels` in `/Volumes/htdocs/CarrotMusic/api.php`; the admin UI is `Country > HeartbeatPlay - App`.
+- Regenerate or review the manifest diff before finishing UI work. Never sync or deploy a production manifest/database unless the user requested that external action; report a pending sync in the handoff when applicable.
+- Validate that the manifest is valid JSON and that both mobile and TV builds still compile after localization changes.
+
 ## Build Notes
 
 Because this project lives on `/Volumes`, Gradle may need a cache directory outside the mounted volume:

@@ -7,6 +7,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -14,6 +15,7 @@ import java.net.CookieHandler;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URLEncoder;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -23,11 +25,15 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MusicRepository {
+    private static final int MUSIC_LIST_LIMIT = 24;
     private static final long SONG_LIST_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final long LANGUAGE_TTL_MS = 7L * 24L * 60L * 60L * 1000L;
     private final SharedPreferences cache;
+    private final Set<String> requestsInFlight = ConcurrentHashMap.newKeySet();
 
     public MusicRepository(Context context) {
         cache = context.getSharedPreferences("heartbeat_music_cache", Context.MODE_PRIVATE);
@@ -39,10 +45,22 @@ public class MusicRepository {
     public interface Callback {
         void onSongs(List<Song> songs);
         void onError(String message);
+
+        default void onCachedSongs(List<Song> songs, boolean refreshing) {
+            onSongs(songs);
+        }
+
+        default void onCacheRefreshFailed(String message) {
+        }
     }
 
     public interface LanguageCallback {
         void onLanguages(List<MusicLanguage> languages);
+        void onError(String message);
+    }
+
+    public interface UiLabelCallback {
+        void onLabels(String language, String revision, JSONObject labelsByDefault);
         void onError(String message);
     }
 
@@ -67,42 +85,72 @@ public class MusicRepository {
     }
 
     public void loadHome(String lang, Callback callback) {
-        String url = BuildConfig.MUSIC_API_BASE + "?action=home&limit=36&lang=" + encode(lang);
-        load(url, "songs", "songs_home_v2_" + (lang == null || lang.isEmpty() ? "en" : lang), SONG_LIST_TTL_MS, callback);
+        loadHome(lang, false, callback);
+    }
+
+    public void loadHome(String lang, boolean forceRefresh, Callback callback) {
+        String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
+        String url = BuildConfig.MUSIC_API_BASE + "?action=home&compact=1&limit=" + MUSIC_LIST_LIMIT + "&lang=" + encode(normalizedLang);
+        load(url, "songs", "songs_home_v2_limit" + MUSIC_LIST_LIMIT + "_" + normalizedLang,
+                SONG_LIST_TTL_MS, true, forceRefresh, callback);
     }
 
     public void loadMonthlyRank(String lang, Callback callback) {
+        loadMonthlyRank(lang, false, callback);
+    }
+
+    public void loadMonthlyRank(String lang, boolean forceRefresh, Callback callback) {
         String month = new SimpleDateFormat("yyyy-MM", Locale.US).format(new Date());
         String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
-        String url = BuildConfig.MUSIC_API_BASE + "?action=rank&limit=36&month=" + encode(month) + "&lang=" + encode(normalizedLang);
-        load(url, "songs", "songs_monthly_rank_v1_" + normalizedLang + "_" + month, SONG_LIST_TTL_MS, callback);
+        String url = BuildConfig.MUSIC_API_BASE + "?action=rank&compact=1&limit=" + MUSIC_LIST_LIMIT + "&month=" + encode(month) + "&lang=" + encode(normalizedLang);
+        load(url, "songs", "songs_monthly_rank_v1_limit" + MUSIC_LIST_LIMIT + "_" + normalizedLang + "_" + month,
+                SONG_LIST_TTL_MS, true, forceRefresh, callback);
     }
 
     public void loadRandom(String lang, Callback callback) {
         String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
-        String url = BuildConfig.MUSIC_API_BASE + "?action=random&limit=36&lang=" + encode(normalizedLang)
+        String url = BuildConfig.MUSIC_API_BASE + "?action=random&limit=" + MUSIC_LIST_LIMIT + "&lang=" + encode(normalizedLang)
                 + "&_=" + System.currentTimeMillis();
         load(url, "songs", "", 0, callback);
     }
 
     public void search(String query, String lang, Callback callback) {
-        load(BuildConfig.MUSIC_API_BASE + "?action=search&limit=48&q=" + encode(query) + "&lang=" + encode(lang), "songs", "", 0, callback);
+        load(BuildConfig.MUSIC_API_BASE + "?action=search&limit=" + MUSIC_LIST_LIMIT + "&q=" + encode(query) + "&lang=" + encode(lang), "songs", "", 0, callback);
     }
 
     public void loadFilteredSongs(String action, String value, String lang, Callback callback) {
         String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
-        String url = BuildConfig.MUSIC_API_BASE + "?action=" + encode(action) + "&limit=60&id=" + encode(value) + "&lang=" + encode(normalizedLang);
-        load(url, "songs", "songs_filter_v1_" + action + "_" + normalizedLang + "_" + value, SONG_LIST_TTL_MS, callback);
+        String url = BuildConfig.MUSIC_API_BASE + "?action=" + encode(action) + "&limit=" + MUSIC_LIST_LIMIT + "&id=" + encode(value) + "&lang=" + encode(normalizedLang);
+        load(url, "songs", "songs_filter_v1_limit" + MUSIC_LIST_LIMIT + "_" + action + "_" + normalizedLang + "_" + value, SONG_LIST_TTL_MS, callback);
     }
 
     public void loadMenuItems(String action, String lang, MenuItemCallback callback) {
+        loadMenuItems(action, lang, false, callback);
+    }
+
+    public void loadMenuItems(String action, String lang, boolean forceRefresh, MenuItemCallback callback) {
+        String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
+        String cacheKey = "menu_items_v1_" + action + "_" + normalizedLang;
+        if (forceRefresh) {
+            cache.edit()
+                    .remove(cacheKey + "_saved_at")
+                    .remove(cacheKey + "_body")
+                    .apply();
+        }
         new Thread(() -> {
             HttpURLConnection connection = null;
             try {
-                connection = (HttpURLConnection) new URL(BuildConfig.MUSIC_API_BASE + "?action=" + encode(action) + "&limit=60&lang=" + encode(lang)).openConnection();
+                String randomQuery = "artists".equals(action) ? "&random=1" : "";
+                String refreshQuery = forceRefresh || "artists".equals(action) ? "&_=" + System.currentTimeMillis() : "";
+                connection = (HttpURLConnection) new URL(BuildConfig.MUSIC_API_BASE + "?action=" + encode(action) + "&limit=60&lang=" + encode(normalizedLang) + randomQuery + refreshQuery).openConnection();
                 connection.setConnectTimeout(12000);
                 connection.setReadTimeout(16000);
                 connection.setRequestProperty("Accept", "application/json");
+                if (forceRefresh) {
+                    connection.setUseCaches(false);
+                    connection.setRequestProperty("Cache-Control", "no-cache, no-store");
+                    connection.setRequestProperty("Pragma", "no-cache");
+                }
                 String body = readAll(connection.getInputStream());
                 callback.onItems(parseMenuItems(body));
             } catch (Exception e) {
@@ -119,7 +167,7 @@ public class MusicRepository {
         new Thread(() -> {
             HttpURLConnection connection = null;
             try {
-                connection = (HttpURLConnection) new URL(BuildConfig.MUSIC_API_BASE + "?action=artist&id=" + encode(artistId) + "&limit=60").openConnection();
+                connection = (HttpURLConnection) new URL(BuildConfig.MUSIC_API_BASE + "?action=artist&id=" + encode(artistId) + "&limit=" + MUSIC_LIST_LIMIT).openConnection();
                 connection.setConnectTimeout(12000);
                 connection.setReadTimeout(16000);
                 connection.setRequestProperty("Accept", "application/json");
@@ -165,6 +213,42 @@ public class MusicRepository {
                 callback.onLanguages(languages);
             } catch (Exception e) {
                 callback.onError(e.getMessage() == null ? "Can not load languages" : e.getMessage());
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
+            }
+        }).start();
+    }
+
+    public void loadUiLabels(String lang, UiLabelCallback callback) {
+        String normalizedLang = lang == null || lang.isEmpty() ? "en" : lang;
+        new Thread(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(BuildConfig.MUSIC_API_BASE
+                        + "?action=app_labels&lang=" + encode(normalizedLang)).openConnection();
+                connection.setConnectTimeout(12000);
+                connection.setReadTimeout(16000);
+                connection.setRequestProperty("Accept", "application/json");
+                int code = connection.getResponseCode();
+                InputStream stream = code >= 200 && code < 300
+                        ? connection.getInputStream()
+                        : connection.getErrorStream();
+                String body = readAll(stream);
+                JSONObject root = new JSONObject(body);
+                if (!root.optBoolean("ok", false)) {
+                    callback.onError(root.optString("error", "Can not load app language labels"));
+                    return;
+                }
+                JSONObject labels = root.optJSONObject("labels_by_default");
+                callback.onLabels(
+                        root.optString("lang", normalizedLang),
+                        root.optString("revision", ""),
+                        labels == null ? new JSONObject() : labels
+                );
+            } catch (Exception e) {
+                callback.onError(e.getMessage() == null ? "Can not load app language labels" : e.getMessage());
             } finally {
                 if (connection != null) {
                     connection.disconnect();
@@ -326,42 +410,114 @@ public class MusicRepository {
     }
 
     private void load(String url, String arrayKey, String cacheKey, long ttlMs, Callback callback) {
-        String cached = getCachedBody(cacheKey, ttlMs);
-        if (cached != null) {
-            try {
-                callback.onSongs(parseSongs(cached, arrayKey));
-                return;
-            } catch (Exception ignored) {
+        load(url, arrayKey, cacheKey, ttlMs, false, false, callback);
+    }
+
+    private void load(String url, String arrayKey, String cacheKey, long ttlMs,
+                      boolean allowStaleCache, Callback callback) {
+        load(url, arrayKey, cacheKey, ttlMs, allowStaleCache, false, callback);
+    }
+
+    private void load(String url, String arrayKey, String cacheKey, long ttlMs,
+                      boolean allowStaleCache, boolean forceRefresh, Callback callback) {
+        if (!forceRefresh) {
+            String cached = getCachedBody(cacheKey, ttlMs);
+            if (cached != null) {
+                try {
+                    callback.onCachedSongs(parseSongs(cached, arrayKey), false);
+                    return;
+                } catch (Exception ignored) {
+                }
             }
         }
 
-        new Thread(() -> {
-            HttpURLConnection connection = null;
-            try {
-                connection = (HttpURLConnection) new URL(url).openConnection();
-                connection.setConnectTimeout(12000);
-                connection.setReadTimeout(16000);
-                connection.setRequestProperty("Accept", "application/json");
-                int code = connection.getResponseCode();
-                InputStream stream = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
-                String body = readAll(stream);
-                JSONObject root = new JSONObject(body);
-                if (!root.optBoolean("ok", false)) {
-                    callback.onError(root.optString("error", "Can not load music"));
-                    return;
-                }
-                if (cacheKey != null && !cacheKey.isEmpty() && ttlMs > 0) {
-                    saveCachedBody(cacheKey, body);
-                }
-                callback.onSongs(parseSongs(body, arrayKey));
-            } catch (Exception e) {
-                callback.onError(e.getMessage() == null ? "Can not load music" : e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
+        boolean staleDelivered = false;
+        if (allowStaleCache) {
+            String stale = getCachedBody(cacheKey);
+            if (stale != null) {
+                try {
+                    callback.onCachedSongs(parseSongs(stale, arrayKey), true);
+                    staleDelivered = true;
+                } catch (Exception ignored) {
                 }
             }
+        }
+        boolean hasFallback = staleDelivered;
+        if (!requestsInFlight.add(url)) {
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                Exception lastError = null;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    HttpURLConnection connection = null;
+                    try {
+                        connection = (HttpURLConnection) new URL(url).openConnection();
+                        connection.setConnectTimeout(12000);
+                        connection.setReadTimeout(16000);
+                        connection.setRequestProperty("Accept", "application/json");
+                        int code = connection.getResponseCode();
+                        if (code >= 500) {
+                            throw new RetryableHttpException("Server unavailable (HTTP " + code + ")");
+                        }
+                        InputStream stream = code >= 200 && code < 300
+                                ? connection.getInputStream()
+                                : connection.getErrorStream();
+                        String body = readAll(stream);
+                        JSONObject root = new JSONObject(body);
+                        if (!root.optBoolean("ok", false)) {
+                            String message = root.optString("error", "Can not load music");
+                            if (hasFallback) {
+                                callback.onCacheRefreshFailed(message);
+                            } else {
+                                callback.onError(message);
+                            }
+                            return;
+                        }
+                        if (cacheKey != null && !cacheKey.isEmpty() && ttlMs > 0) {
+                            saveCachedBody(cacheKey, body);
+                        }
+                        callback.onSongs(parseSongs(body, arrayKey));
+                        return;
+                    } catch (Exception error) {
+                        lastError = error;
+                        boolean retryable = error instanceof SocketTimeoutException
+                                || error instanceof RetryableHttpException;
+                        if (!retryable || attempt == 1) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(600L * (attempt + 1L));
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            lastError = interrupted;
+                            break;
+                        }
+                    } finally {
+                        if (connection != null) {
+                            connection.disconnect();
+                        }
+                    }
+                }
+                String message = lastError == null || lastError.getMessage() == null
+                        ? "Can not load music"
+                        : lastError.getMessage();
+                if (hasFallback) {
+                    callback.onCacheRefreshFailed(message);
+                } else {
+                    callback.onError(message);
+                }
+            } finally {
+                requestsInFlight.remove(url);
+            }
         }).start();
+    }
+
+    private static class RetryableHttpException extends IOException {
+        RetryableHttpException(String message) {
+            super(message);
+        }
     }
 
     private List<Song> parseSongs(String body, String arrayKey) throws Exception {
@@ -426,6 +582,13 @@ public class MusicRepository {
             return null;
         }
         return body;
+    }
+
+    private String getCachedBody(String key) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        return cache.getString(key + "_body", null);
     }
 
     private void saveCachedBody(String key, String body) {

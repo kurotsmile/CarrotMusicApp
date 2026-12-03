@@ -78,6 +78,7 @@ public class MainActivity extends Activity {
     private static final int LOOP_MODE_ALL = 1;
     private static final int LOOP_MODE_ONE = 2;
     private static final int LOOP_MODE_SHUFFLE = 3;
+    private static final long UI_LABEL_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int DARK = Color.rgb(16, 11, 9);
     private static final int BG = Color.rgb(255, 247, 242);
     private static final int CARD = Color.WHITE;
@@ -96,6 +97,8 @@ public class MainActivity extends Activity {
     private final Map<String, List<ImageView>> songLoadingViews = new HashMap<>();
     private final List<MusicLanguage> languages = new ArrayList<>();
     private final List<MusicMenuAction> menuActions = new ArrayList<>();
+    private final Map<String, ImageView> bottomMenuIcons = new HashMap<>();
+    private final Map<String, TextView> bottomMenuLabels = new HashMap<>();
     private final Handler sleepTimerHandler = new Handler(Looper.getMainLooper());
     private final Handler playbackPositionHandler = new Handler(Looper.getMainLooper());
     private LinearLayout songList;
@@ -103,6 +106,7 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private ProgressBar playbackProgressBar;
     private ProgressBar playbackPositionBar;
+    private TextView playbackTimeView;
     private TextView nowPlayingTitleView;
     private TextView nowPlayingArtistView;
     private LinearLayout languageButton;
@@ -113,8 +117,7 @@ public class MainActivity extends Activity {
     private ImageButton searchClearButton;
     private ImageButton searchMicButton;
     private LinearLayout playerBar;
-    private ImageButton menuButton;
-    private ImageButton playlistButton;
+    private LinearLayout bottomMenu;
     private ImageButton prevButton;
     private ImageButton playPauseButton;
     private ImageButton nextButton;
@@ -128,9 +131,11 @@ public class MainActivity extends Activity {
     private Song pendingExportSong = null;
     private String loadingSongId = "";
     private SharedPreferences appPrefs;
+    private UiLabelManager uiLabels;
     private DownloadManager downloadManager;
     private MediaController controller;
     private String currentLang = "en";
+    private String activeBottomMenu = "list";
     private String lastHeading = "New songs";
     private String currentHomeTab = "new";
     private boolean showingDetail = false;
@@ -138,6 +143,12 @@ public class MainActivity extends Activity {
     private boolean detailBackToPlaylist = false;
     private boolean currentListHasHomeBack = false;
     private boolean searchLoading = false;
+    private boolean homeLoading = false;
+    private boolean monthlyRankLoading = false;
+    private boolean randomLoading = false;
+    private boolean homeRefreshFailed = false;
+    private boolean monthlyRankRefreshFailed = false;
+    private boolean randomRefreshFailed = false;
     private boolean accountLoggedIn = false;
     private String accountName = "";
     private String accountEmail = "";
@@ -157,6 +168,10 @@ public class MainActivity extends Activity {
                 playbackPositionBar.setProgress(duration > 0L
                         ? (int) Math.min(1000L, position * 1000L / duration)
                         : 0);
+                if (playbackTimeView != null) {
+                    playbackTimeView.setText(formatPlaybackTime(position) + " / "
+                            + formatPlaybackTime(Math.max(0L, duration)));
+                }
             }
             playbackPositionHandler.postDelayed(this, 500L);
         }
@@ -209,6 +224,7 @@ public class MainActivity extends Activity {
         monetizationManager = new MonetizationManager(this, appPrefs);
         monetizationManager.start();
         currentLang = appPrefs.getString("selected_lang", "en");
+        uiLabels = new UiLabelManager(this, currentLang);
         accountLoggedIn = appPrefs.getBoolean("account_logged_in", false);
         accountName = appPrefs.getString("account_name", "");
         accountEmail = appPrefs.getString("account_email", "");
@@ -220,6 +236,35 @@ public class MainActivity extends Activity {
         connectController();
         loadLanguages();
         loadHome();
+        boolean forceUiLabelRefresh = appPrefs.getBoolean("force_ui_label_refresh", false);
+        if (forceUiLabelRefresh) {
+            appPrefs.edit().remove("force_ui_label_refresh").apply();
+        }
+        refreshUiLabels(forceUiLabelRefresh);
+    }
+
+    private void refreshUiLabels(boolean forceRefresh) {
+        if (!forceRefresh && !uiLabels.needsRefresh(currentLang, UI_LABEL_TTL_MS)) {
+            return;
+        }
+        repository.loadUiLabels(currentLang, new MusicRepository.UiLabelCallback() {
+            @Override
+            public void onLabels(String language, String revision, org.json.JSONObject labelsByDefault) {
+                boolean changed = uiLabels.update(language, revision, labelsByDefault);
+                if (changed && language.equalsIgnoreCase(currentLang) && !isFinishing() && !isDestroyed()) {
+                    runOnUiThread(MainActivity.this::recreate);
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                // Keep the bundled English strings or the last cached language bundle.
+            }
+        });
+    }
+
+    private String tr(String defaultValue) {
+        return uiLabels == null ? defaultValue : uiLabels.text(defaultValue);
     }
 
     private void setupMenuActions() {
@@ -230,6 +275,9 @@ public class MainActivity extends Activity {
         menuActions.add(new GenreMenuAction());
         menuActions.add(new MemoryMenuAction());
         menuActions.add(new TourismMenuAction());
+        if ("mobile".equals(BuildConfig.FLAVOR)) {
+            menuActions.add(new RateMenuAction());
+        }
         menuActions.add(new SleepTimerMenuAction());
         if (monetizationManager.isAvailable()) {
             menuActions.add(new RemoveAdsMenuAction());
@@ -246,31 +294,19 @@ public class MainActivity extends Activity {
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(20), dp(18), dp(20), dp(16));
+        header.setPadding(dp(20), dp(12), dp(20), dp(12));
         header.setBackgroundColor(DARK);
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout titleRow = new LinearLayout(this);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(titleRow, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView titleView = new TextView(this);
-        titleView.setText("Heartbeat Music");
-        titleView.setTextColor(Color.WHITE);
-        titleView.setTextSize(28);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleRow.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1));
-
-        playlistButton = new ImageButton(this);
-        playlistButton.setImageResource(R.drawable.playlist);
-        playlistButton.setColorFilter(Color.WHITE);
-        playlistButton.setBackgroundColor(Color.rgb(36, 17, 11));
-        playlistButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        playlistButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        LinearLayout.LayoutParams playlistParams = new LinearLayout.LayoutParams(dp(42), dp(42));
-        playlistParams.setMargins(dp(8), 0, 0, 0);
-        titleRow.addView(playlistButton, playlistParams);
-        playlistButton.setOnClickListener(view -> renderPlaylistScreen());
+        LinearLayout searchBar = new LinearLayout(this);
+        searchBar.setGravity(Gravity.CENTER_VERTICAL);
+        searchBar.setPadding(dp(12), 0, dp(8), 0);
+        searchBar.setBackgroundColor(Color.rgb(36, 17, 11));
+        headerRow.addView(searchBar, new LinearLayout.LayoutParams(0, dp(48), 1));
 
         languageButton = new LinearLayout(this);
         languageButton.setGravity(Gravity.CENTER);
@@ -287,36 +323,14 @@ public class MainActivity extends Activity {
         languageText.setTypeface(Typeface.DEFAULT_BOLD);
         languageText.setPadding(dp(7), 0, 0, 0);
         languageButton.addView(languageText);
-        titleRow.addView(languageButton, new LinearLayout.LayoutParams(-2, dp(42)));
+        LinearLayout.LayoutParams languageParams = new LinearLayout.LayoutParams(-2, dp(42));
+        languageParams.setMargins(dp(8), 0, 0, 0);
+        headerRow.addView(languageButton, languageParams);
         languageButton.setOnClickListener(view -> showLanguageChooser());
-
-        menuButton = new ImageButton(this);
-        menuButton.setImageResource(R.drawable.menu);
-        menuButton.setColorFilter(Color.WHITE);
-        menuButton.setBackgroundColor(Color.rgb(36, 17, 11));
-        menuButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        menuButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        LinearLayout.LayoutParams menuParams = new LinearLayout.LayoutParams(dp(42), dp(42));
-        menuParams.setMargins(dp(8), 0, 0, 0);
-        titleRow.addView(menuButton, menuParams);
-        menuButton.setOnClickListener(view -> showMainMenuPanel());
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("A warm place for songs, memories, and music from around the world.");
-        subtitle.setTextColor(Color.rgb(255, 207, 189));
-        subtitle.setTextSize(14);
-        subtitle.setPadding(0, dp(4), 0, dp(14));
-        header.addView(subtitle);
-
-        LinearLayout searchBar = new LinearLayout(this);
-        searchBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchBar.setPadding(dp(12), 0, dp(8), 0);
-        searchBar.setBackgroundColor(Color.rgb(36, 17, 11));
-        header.addView(searchBar, new LinearLayout.LayoutParams(-1, dp(48)));
 
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
-        searchInput.setHint("Search songs, artists, albums...");
+        searchInput.setHint(tr("Search songs, artists, albums..."));
         searchInput.setTextColor(Color.WHITE);
         searchInput.setHintTextColor(Color.rgb(255, 215, 196));
         searchInput.setInputType(InputType.TYPE_CLASS_TEXT);
@@ -385,7 +399,7 @@ public class MainActivity extends Activity {
         mainScrollView = new ScrollView(this);
         songList = new LinearLayout(this);
         songList.setOrientation(LinearLayout.VERTICAL);
-        songList.setPadding(dp(14), dp(14), dp(14), dp(104));
+        songList.setPadding(dp(14), dp(14), dp(14), dp(14));
         mainScrollView.addView(songList);
         page.addView(mainScrollView, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -393,8 +407,7 @@ public class MainActivity extends Activity {
         playerBar.setOrientation(LinearLayout.VERTICAL);
         playerBar.setBackgroundColor(DARK);
         playerBar.setVisibility(View.GONE);
-        FrameLayout.LayoutParams playerParams = new FrameLayout.LayoutParams(-1, dp(84), Gravity.BOTTOM);
-        root.addView(playerBar, playerParams);
+        page.addView(playerBar, new LinearLayout.LayoutParams(-1, dp(84)));
 
         playbackProgressBar = new ProgressBar(this);
         playbackProgressBar.setIndeterminate(true);
@@ -457,7 +470,7 @@ public class MainActivity extends Activity {
         playerContent.addView(nowPlayingBox, new LinearLayout.LayoutParams(0, -2, 1));
 
         nowPlayingTitleView = new TextView(this);
-        nowPlayingTitleView.setText("Choose a song to play");
+        nowPlayingTitleView.setText(tr("Choose a song to play"));
         nowPlayingTitleView.setTextColor(Color.WHITE);
         nowPlayingTitleView.setTextSize(15);
         nowPlayingTitleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -481,6 +494,14 @@ public class MainActivity extends Activity {
         loopParams.setMargins(dp(6), 0, 0, 0);
         playerContent.addView(loopModeButton, loopParams);
         loopModeButton.setOnClickListener(view -> showLoopModeDialog());
+
+        playbackTimeView = bodyText("00:00 / 00:00", 12, Color.WHITE);
+        playbackTimeView.setGravity(Gravity.CENTER);
+        playbackTimeView.setSingleLine(true);
+        playbackTimeView.setVisibility(isLandscapeLayout() ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams timeParams = new LinearLayout.LayoutParams(-2, dp(40));
+        timeParams.setMargins(dp(8), 0, dp(2), 0);
+        playerContent.addView(playbackTimeView, timeParams);
 
         infoButton = new ImageButton(this);
         infoButton.setImageResource(R.drawable.info);
@@ -510,23 +531,115 @@ public class MainActivity extends Activity {
         playbackPositionBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(67, 46, 39)));
         playerBar.addView(playbackPositionBar, new LinearLayout.LayoutParams(-1, dp(3)));
 
+        bottomMenu = new LinearLayout(this);
+        bottomMenu.setGravity(Gravity.CENTER);
+        bottomMenu.setBackgroundColor(Color.rgb(36, 17, 11));
+        configureBottomMenu();
+        page.addView(bottomMenu, new LinearLayout.LayoutParams(-1, dp(64)));
+
         setContentView(root);
     }
 
+    private void configureBottomMenu() {
+        bottomMenu.removeAllViews();
+        bottomMenuIcons.clear();
+        bottomMenuLabels.clear();
+        bottomMenu.addView(bottomMenuItem("list", "List Music", R.drawable.list_music, this::loadHome), new LinearLayout.LayoutParams(0, -1, 1));
+        bottomMenu.addView(bottomMenuItem("playlist", "Playlist", R.drawable.playlist, this::renderPlaylistScreen), new LinearLayout.LayoutParams(0, -1, 1));
+        bottomMenu.addView(bottomMenuItem("artists", "Artists", R.drawable.singer,
+                () -> loadMenuItems("Artists", "artists", R.drawable.singer)), new LinearLayout.LayoutParams(0, -1, 1));
+        if (isLandscapeLayout()) {
+            bottomMenu.addView(bottomMenuItem("genres", "Genres", R.drawable.genre,
+                    () -> loadMenuItems("Genres", "genres", R.drawable.genre)), new LinearLayout.LayoutParams(0, -1, 1));
+            bottomMenu.addView(bottomMenuItem("travel", "Travel", R.drawable.tourism,
+                    () -> loadMenuItems("Travel", "tourism", R.drawable.tourism)), new LinearLayout.LayoutParams(0, -1, 1));
+        }
+        bottomMenu.addView(bottomMenuItem("menu", "Menu", R.drawable.menu, this::showMainMenuPanel), new LinearLayout.LayoutParams(0, -1, 1));
+    }
+
+    private View bottomMenuItem(String key, String title, int iconRes, Runnable action) {
+        String translatedTitle = tr(title);
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(0, dp(6), 0, dp(5));
+        item.setContentDescription(translatedTitle);
+        item.setFocusable(true);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(isBottomMenuItemActive(key) ? ACCENT : Color.WHITE);
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        item.addView(icon, new LinearLayout.LayoutParams(dp(27), dp(27)));
+        bottomMenuIcons.put(key, icon);
+
+        TextView label = bodyText(translatedTitle, 11, isBottomMenuItemActive(key) ? ACCENT : Color.WHITE);
+        label.setGravity(Gravity.CENTER);
+        label.setSingleLine(true);
+        label.setPadding(0, dp(2), 0, 0);
+        item.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        bottomMenuLabels.put(key, label);
+        item.setOnClickListener(view -> action.run());
+        return item;
+    }
+
+    private void setActiveBottomMenu(String key) {
+        activeBottomMenu = key;
+        String visibleKey = !isLandscapeLayout() && ("genres".equals(key) || "travel".equals(key)) ? "menu" : key;
+        for (Map.Entry<String, ImageView> entry : bottomMenuIcons.entrySet()) {
+            entry.getValue().setColorFilter(entry.getKey().equals(visibleKey) ? ACCENT : Color.WHITE);
+        }
+        for (Map.Entry<String, TextView> entry : bottomMenuLabels.entrySet()) {
+            entry.getValue().setTextColor(entry.getKey().equals(visibleKey) ? ACCENT : Color.WHITE);
+        }
+    }
+
+    private boolean isBottomMenuItemActive(String key) {
+        return key.equals(activeBottomMenu)
+                || (!isLandscapeLayout() && "menu".equals(key)
+                && ("genres".equals(activeBottomMenu) || "travel".equals(activeBottomMenu)));
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        configureBottomMenu();
+        if (playbackTimeView != null) {
+            playbackTimeView.setVisibility(isLandscapeLayout() ? View.VISIBLE : View.GONE);
+        }
+        if (showingDetail && !detailSongId.isEmpty()) {
+            int index = findSongIndex(detailSongId);
+            if (index >= 0) {
+                showSongDetail(currentSongs.get(index), index);
+            }
+        }
+    }
+
     private void showMainMenuPanel() {
+        String previousBottomMenu = activeBottomMenu;
+        boolean[] menuItemSelected = new boolean[]{false};
+        setActiveBottomMenu("menu");
         Dialog dialog = new Dialog(this);
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(18), dp(24), dp(18), dp(18));
         panel.setBackgroundColor(Color.WHITE);
 
-        TextView title = bodyText("Heartbeat Music", 21, TEXT);
+        TextView title = bodyText(tr("Heartbeat Music"), 21, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, 0, 0, dp(14));
         panel.addView(title);
 
+        ScrollView menuScroll = new ScrollView(this);
+        menuScroll.setFillViewport(true);
+        menuScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout menuList = new LinearLayout(this);
+        menuList.setOrientation(LinearLayout.VERTICAL);
+        menuScroll.addView(menuList, new ScrollView.LayoutParams(-1, -2));
+        panel.addView(menuScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
         for (MusicMenuAction action : menuActions) {
-            panel.addView(menuRow(action, dialog));
+            menuList.addView(menuRow(action, dialog, menuItemSelected));
         }
 
         dialog.setContentView(panel);
@@ -535,19 +648,24 @@ public class MainActivity extends Activity {
             if (!dialog.isShowing()) {
                 return;
             }
-            for (int i = 0; i < panel.getChildCount(); i++) {
-                View child = panel.getChildAt(i);
+            for (int i = 0; i < menuList.getChildCount(); i++) {
+                View child = menuList.getChildAt(i);
                 Object tag = child.getTag();
                 if (tag instanceof TextView) {
                     ((TextView) tag).setText(sleepTimerActive
                             ? sleepTimerCountdownLabel()
-                            : "Stop music or close the app later");
+                            : tr("Stop music or close the app later"));
                     break;
                 }
             }
             sleepTimerHandler.postDelayed(countdownUpdater[0], 1000L);
         };
-        dialog.setOnDismissListener(dismissed -> sleepTimerHandler.removeCallbacks(countdownUpdater[0]));
+        dialog.setOnDismissListener(dismissed -> {
+            sleepTimerHandler.removeCallbacks(countdownUpdater[0]);
+            if (!menuItemSelected[0]) {
+                setActiveBottomMenu(previousBottomMenu);
+            }
+        });
         Window window = dialog.getWindow();
         dialog.setOnShowListener(shownDialog -> {
             Window shownWindow = dialog.getWindow();
@@ -564,7 +682,7 @@ public class MainActivity extends Activity {
         sleepTimerHandler.post(countdownUpdater[0]);
     }
 
-    private View menuRow(MusicMenuAction action, Dialog dialog) {
+    private View menuRow(MusicMenuAction action, Dialog dialog, boolean[] menuItemSelected) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -590,19 +708,20 @@ public class MainActivity extends Activity {
         textBox.setPadding(dp(12), 0, 0, 0);
         row.addView(textBox, new LinearLayout.LayoutParams(0, -2, 1));
 
-        TextView titleView = bodyText(action.title(), 16, TEXT);
+        TextView titleView = bodyText(tr(action.title()), 16, TEXT);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         textBox.addView(titleView);
 
         TextView subtitleView = bodyText(action instanceof SleepTimerMenuAction && sleepTimerActive
                 ? sleepTimerCountdownLabel()
-                : action.subtitle(), 12, MUTED);
+                : tr(action.subtitle()), 12, MUTED);
         subtitleView.setPadding(0, dp(4), 0, 0);
         textBox.addView(subtitleView);
         if (action instanceof SleepTimerMenuAction) {
             row.setTag(subtitleView);
         }
         row.setOnClickListener(view -> {
+            menuItemSelected[0] = true;
             dialog.dismiss();
             action.open(this);
         });
@@ -628,7 +747,7 @@ public class MainActivity extends Activity {
         logoParams.setMargins(0, 0, 0, dp(10));
         panel.addView(logo, logoParams);
 
-        TextView title = bodyText(accountLoggedIn ? "Profile" : (registerMode ? "Create account" : "Sign in"), 21, TEXT);
+        TextView title = bodyText(tr(accountLoggedIn ? "Profile" : (registerMode ? "Create account" : "Sign in")), 21, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, 0, 0, dp(8));
@@ -644,7 +763,7 @@ public class MainActivity extends Activity {
             email.setPadding(0, dp(4), 0, dp(16));
             panel.addView(email);
 
-            TextView cloudTitle = bodyText("Cloud playlists", 16, ACCENT);
+            TextView cloudTitle = bodyText(tr("Cloud playlists"), 16, ACCENT);
             cloudTitle.setTypeface(Typeface.DEFAULT_BOLD);
             cloudTitle.setPadding(0, 0, 0, dp(8));
             panel.addView(cloudTitle);
@@ -659,7 +778,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         cloudList.removeAllViews();
                         if (playlists.isEmpty()) {
-                            cloudList.addView(bodyText("No cloud playlists yet.", 15, MUTED));
+                            cloudList.addView(bodyText(tr("No cloud playlists yet."), 15, MUTED));
                             return;
                         }
                         for (CloudPlaylist playlist : playlists) {
@@ -692,7 +811,7 @@ public class MainActivity extends Activity {
                         .apply();
                 repository.clearSession();
                 dialog.dismiss();
-                Toast.makeText(this, "Signed out.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, tr("Signed out."), Toast.LENGTH_SHORT).show();
             });
         } else {
             LinearLayout tabs = new LinearLayout(this);
@@ -748,11 +867,11 @@ public class MainActivity extends Activity {
                 String password = passwordInput.getText() == null ? "" : passwordInput.getText().toString();
                 String confirm = finalConfirmInput == null || finalConfirmInput.getText() == null ? password : finalConfirmInput.getText().toString();
                 if (email.isEmpty() || password.isEmpty()) {
-                    Toast.makeText(this, "Please enter your email and password.", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, tr("Please enter your email and password."), Toast.LENGTH_SHORT).show();
                     return;
                 }
                 if (registerMode && name.isEmpty()) {
-                    Toast.makeText(this, "Please enter your name.", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, tr("Please enter your name."), Toast.LENGTH_SHORT).show();
                     return;
                 }
                 submit.setEnabled(false);
@@ -804,7 +923,7 @@ public class MainActivity extends Activity {
     private EditText profileInput(String hint, int inputType) {
         EditText input = new EditText(this);
         input.setSingleLine(true);
-        input.setHint(hint);
+        input.setHint(tr(hint));
         input.setInputType(inputType);
         input.setTextColor(TEXT);
         input.setHintTextColor(MUTED);
@@ -814,7 +933,7 @@ public class MainActivity extends Activity {
     }
 
     private TextView profileActionButton(String text, int background, int color) {
-        TextView button = bodyText(text, 15, color);
+        TextView button = bodyText(tr(text), 15, color);
         button.setGravity(Gravity.CENTER);
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setBackgroundColor(background);
@@ -842,7 +961,7 @@ public class MainActivity extends Activity {
         textBox.setPadding(dp(12), 0, 0, 0);
         row.addView(textBox, new LinearLayout.LayoutParams(0, -2, 1));
 
-        TextView name = bodyText(playlist.name.isEmpty() ? "Playlist" : playlist.name, 15, TEXT);
+        TextView name = bodyText(playlist.name.isEmpty() ? tr("Playlist") : playlist.name, 15, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         textBox.addView(name);
         String subtitle = playlist.songCount + " songs";
@@ -860,13 +979,13 @@ public class MainActivity extends Activity {
         panel.setPadding(dp(18), dp(22), dp(18), dp(18));
         panel.setBackgroundColor(BG);
 
-        TextView title = bodyText("Sleep Timer", 21, TEXT);
+        TextView title = bodyText(tr("Sleep Timer"), 21, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, 0, 0, dp(14));
         panel.addView(title);
 
         Switch activeSwitch = new Switch(this);
-        activeSwitch.setText("Enable");
+        activeSwitch.setText(tr("Enable"));
         activeSwitch.setTextColor(TEXT);
         activeSwitch.setTextSize(16);
         activeSwitch.setTypeface(Typeface.DEFAULT_BOLD);
@@ -884,7 +1003,7 @@ public class MainActivity extends Activity {
         timerSlider.setProgress(sleepTimerIndex);
         panel.addView(timerSlider, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView actionLabel = bodyText("When time is up", 15, TEXT);
+        TextView actionLabel = bodyText(tr("When time is up"), 15, TEXT);
         actionLabel.setTypeface(Typeface.DEFAULT_BOLD);
         actionLabel.setPadding(0, dp(16), 0, dp(8));
         panel.addView(actionLabel);
@@ -893,13 +1012,13 @@ public class MainActivity extends Activity {
         actionGroup.setOrientation(RadioGroup.VERTICAL);
         RadioButton stopMusic = new RadioButton(this);
         stopMusic.setId(1001);
-        stopMusic.setText("Stop music");
+        stopMusic.setText(tr("Stop music"));
         stopMusic.setTextColor(TEXT);
         stopMusic.setTextSize(15);
         actionGroup.addView(stopMusic);
         RadioButton closeApp = new RadioButton(this);
         closeApp.setId(1002);
-        closeApp.setText("Close app");
+        closeApp.setText(tr("Close app"));
         closeApp.setTextColor(TEXT);
         closeApp.setTextSize(15);
         actionGroup.addView(closeApp);
@@ -910,10 +1029,10 @@ public class MainActivity extends Activity {
             sleepTimerActive = checked;
             if (checked) {
                 scheduleSleepTimer();
-                Toast.makeText(this, "Sleep timer enabled.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, tr("Sleep timer enabled."), Toast.LENGTH_SHORT).show();
             } else {
                 cancelSleepTimer();
-                Toast.makeText(this, "Sleep timer disabled.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, tr("Sleep timer disabled."), Toast.LENGTH_SHORT).show();
             }
         });
         timerSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -982,7 +1101,7 @@ public class MainActivity extends Activity {
                     finish();
                 }
             } else {
-                Toast.makeText(this, "Music stopped by sleep timer.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, tr("Music stopped by sleep timer."), Toast.LENGTH_SHORT).show();
             }
         };
         sleepTimerHandler.postDelayed(sleepTimerRunnable, minutes * 60L * 1000L);
@@ -1041,7 +1160,7 @@ public class MainActivity extends Activity {
         panel.setPadding(dp(18), dp(24), dp(18), dp(18));
         panel.setBackgroundColor(BG);
 
-        TextView title = bodyText("Country + Language", 20, TEXT);
+        TextView title = bodyText(tr("Country + Language"), 20, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, 0, 0, dp(14));
         panel.addView(title);
@@ -1057,7 +1176,7 @@ public class MainActivity extends Activity {
         }
 
         if (languages.isEmpty()) {
-            TextView empty = bodyText("Loading languages...", 15, MUTED);
+            TextView empty = bodyText(tr("Loading languages..."), 15, MUTED);
             empty.setPadding(dp(8), dp(22), dp(8), dp(22));
             rows.addView(empty);
         }
@@ -1138,10 +1257,16 @@ public class MainActivity extends Activity {
 
         row.setOnClickListener(view -> {
             currentLang = language.lang == null || language.lang.isEmpty() ? "en" : language.lang;
-            appPrefs.edit().putString("selected_lang", currentLang).apply();
-            updateSelectedLanguageUi(language);
+            appPrefs.edit()
+                    .putString("selected_lang", currentLang)
+                    .putBoolean("force_ui_label_refresh", true)
+                    .apply();
             dialog.dismiss();
-            loadHome();
+            homeRefreshFailed = false;
+            monthlyRankRefreshFailed = false;
+            randomRefreshFailed = false;
+            uiLabels.activateLanguage(currentLang);
+            recreate();
         });
         return row;
     }
@@ -1201,11 +1326,27 @@ public class MainActivity extends Activity {
         try {
             startActivityForResult(intent, VOICE_SEARCH_REQUEST);
         } catch (Exception e) {
-            Toast.makeText(this, "Voice search is not supported on this device.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("Voice search is not supported on this device."), Toast.LENGTH_SHORT).show();
         }
     }
 
     private void loadHome() {
+        loadHome(false);
+    }
+
+    private void loadHome(boolean forceRefresh) {
+        setActiveBottomMenu("list");
+        if (homeLoading) {
+            currentHomeTab = "new";
+            if (homeSongs.isEmpty()) {
+                progressBar.setVisibility(View.VISIBLE);
+                showListLoading("Loading new songs...");
+            } else {
+                renderHomeTabs("new");
+            }
+            return;
+        }
+        homeLoading = true;
         showingDetail = false;
         showingHomeTabs = true;
         detailBackToPlaylist = false;
@@ -1213,65 +1354,137 @@ public class MainActivity extends Activity {
         currentHomeTab = "new";
         progressBar.setVisibility(View.VISIBLE);
         showListLoading("Loading new songs...");
-        repository.loadHome(currentLang, new MusicRepository.Callback() {
+        repository.loadHome(currentLang, forceRefresh, new MusicRepository.Callback() {
             @Override
             public void onSongs(List<Song> songs) {
-                runOnUiThread(() -> {
-                    homeSongs.clear();
-                    homeSongs.addAll(songs);
-                    randomSongs.clear();
-                    renderHomeTabs("new");
-                    loadMonthlyRank(false);
-                });
+                applyHomeSongs(songs, false, true);
+            }
+
+            @Override
+            public void onCachedSongs(List<Song> songs, boolean refreshing) {
+                applyHomeSongs(songs, refreshing, !refreshing);
+            }
+
+            @Override
+            public void onCacheRefreshFailed(String message) {
+                showHomeTabRefreshFailure("new", message);
             }
 
             @Override
             public void onError(String message) {
-                runOnUiThread(() -> showError(message));
+                showHomeTabRefreshFailure("new", message);
+            }
+        });
+    }
+
+    private void applyHomeSongs(List<Song> songs, boolean refreshing, boolean clearRefreshFailure) {
+        runOnUiThread(() -> {
+            homeLoading = refreshing;
+            if (clearRefreshFailure) {
+                homeRefreshFailed = false;
+            }
+            homeSongs.clear();
+            homeSongs.addAll(songs);
+            randomSongs.clear();
+            if ("new".equals(currentHomeTab)) {
+                renderHomeTabs("new");
             }
         });
     }
 
     private void loadRandomSongs() {
+        if (randomLoading) {
+            return;
+        }
+        randomLoading = true;
         progressBar.setVisibility(View.VISIBLE);
         showListLoading("Loading random songs...");
         repository.loadRandom(currentLang, new MusicRepository.Callback() {
             @Override
             public void onSongs(List<Song> songs) {
                 runOnUiThread(() -> {
+                    randomLoading = false;
+                    randomRefreshFailed = false;
                     randomSongs.clear();
                     randomSongs.addAll(songs);
-                    renderHomeTabs("random");
-                });
-            }
-
-            @Override
-            public void onError(String message) {
-                runOnUiThread(() -> showError(message));
-            }
-        });
-    }
-
-    private void loadMonthlyRank(boolean showWhenLoaded) {
-        if (showWhenLoaded) {
-            progressBar.setVisibility(View.VISIBLE);
-            showListLoading("Loading monthly chart...");
-        }
-        repository.loadMonthlyRank(currentLang, new MusicRepository.Callback() {
-            @Override
-            public void onSongs(List<Song> songs) {
-                runOnUiThread(() -> {
-                    monthlyRankSongs.clear();
-                    monthlyRankSongs.addAll(songs);
-                    if (showWhenLoaded || "rank".equals(currentHomeTab)) {
-                        renderHomeTabs("rank");
+                    if ("random".equals(currentHomeTab)) {
+                        renderHomeTabs("random");
                     }
                 });
             }
 
             @Override
             public void onError(String message) {
-                runOnUiThread(() -> showError(message));
+                showHomeTabRefreshFailure("random", message);
+            }
+        });
+    }
+
+    private void loadMonthlyRank(boolean showWhenLoaded) {
+        loadMonthlyRank(showWhenLoaded, false);
+    }
+
+    private void loadMonthlyRank(boolean showWhenLoaded, boolean forceRefresh) {
+        if (monthlyRankLoading) {
+            return;
+        }
+        monthlyRankLoading = true;
+        if (showWhenLoaded) {
+            progressBar.setVisibility(View.VISIBLE);
+            showListLoading("Loading monthly chart...");
+        }
+        repository.loadMonthlyRank(currentLang, forceRefresh, new MusicRepository.Callback() {
+            @Override
+            public void onSongs(List<Song> songs) {
+                applyMonthlyRankSongs(songs, false, true);
+            }
+
+            @Override
+            public void onCachedSongs(List<Song> songs, boolean refreshing) {
+                applyMonthlyRankSongs(songs, refreshing, !refreshing);
+            }
+
+            @Override
+            public void onCacheRefreshFailed(String message) {
+                showHomeTabRefreshFailure("rank", message);
+            }
+
+            @Override
+            public void onError(String message) {
+                showHomeTabRefreshFailure("rank", message);
+            }
+        });
+    }
+
+    private void applyMonthlyRankSongs(List<Song> songs, boolean refreshing, boolean clearRefreshFailure) {
+        runOnUiThread(() -> {
+            monthlyRankLoading = refreshing;
+            if (clearRefreshFailure) {
+                monthlyRankRefreshFailed = false;
+            }
+            monthlyRankSongs.clear();
+            monthlyRankSongs.addAll(songs);
+            if ("rank".equals(currentHomeTab)) {
+                renderHomeTabs("rank");
+            }
+        });
+    }
+
+    private void showHomeTabRefreshFailure(String tab, String message) {
+        runOnUiThread(() -> {
+            if ("rank".equals(tab)) {
+                monthlyRankLoading = false;
+                monthlyRankRefreshFailed = true;
+            } else if ("random".equals(tab)) {
+                randomLoading = false;
+                randomRefreshFailed = true;
+            } else {
+                homeLoading = false;
+                homeRefreshFailed = true;
+            }
+            if (tab.equals(currentHomeTab)) {
+                renderHomeTabs(tab);
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
             }
         });
     }
@@ -1285,6 +1498,19 @@ public class MainActivity extends Activity {
     }
 
     void loadMenuItems(String heading, String action, int fallbackIconRes) {
+        loadMenuItems(heading, action, fallbackIconRes, false);
+    }
+
+    private void loadMenuItems(String heading, String action, int fallbackIconRes, boolean forceRefresh) {
+        if ("artists".equals(action)) {
+            setActiveBottomMenu("artists");
+        } else if ("genres".equals(action)) {
+            setActiveBottomMenu("genres");
+        } else if ("tourism".equals(action)) {
+            setActiveBottomMenu("travel");
+        } else {
+            setActiveBottomMenu("menu");
+        }
         showingDetail = false;
         showingHomeTabs = false;
         detailBackToPlaylist = false;
@@ -1294,10 +1520,10 @@ public class MainActivity extends Activity {
         detailSongId = "";
         progressBar.setVisibility(View.VISIBLE);
         showListLoading("Loading " + heading.toLowerCase(Locale.getDefault()) + "...");
-        repository.loadMenuItems(action, currentLang, new MusicRepository.MenuItemCallback() {
+        repository.loadMenuItems(action, currentLang, forceRefresh, new MusicRepository.MenuItemCallback() {
             @Override
             public void onItems(List<MenuListItem> items) {
-                runOnUiThread(() -> renderMenuItems(heading, items, fallbackIconRes));
+                runOnUiThread(() -> renderMenuItems(heading, action, items, fallbackIconRes));
             }
 
             @Override
@@ -1308,6 +1534,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadSearch(String query) {
+        setActiveBottomMenu("list");
         showingDetail = false;
         showingHomeTabs = false;
         detailBackToPlaylist = false;
@@ -1336,7 +1563,7 @@ public class MainActivity extends Activity {
 
     private void loadSongsByFilter(String heading, String action, String value) {
         if (value == null || value.trim().isEmpty()) {
-            Toast.makeText(this, "No data available for this list.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("No data available for this list."), Toast.LENGTH_SHORT).show();
             return;
         }
         showingDetail = false;
@@ -1382,7 +1609,7 @@ public class MainActivity extends Activity {
         icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         row.addView(icon, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
-        TextView text = bodyText(message, 15, MUTED);
+        TextView text = bodyText(tr(message), 15, MUTED);
         text.setTypeface(Typeface.DEFAULT_BOLD);
         text.setPadding(dp(12), 0, 0, 0);
         row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1442,7 +1669,7 @@ public class MainActivity extends Activity {
         songList.addView(heading(heading));
 
         if (songs.isEmpty()) {
-            TextView empty = bodyText("No playable songs found.", 16, MUTED);
+            TextView empty = bodyText(tr("No playable songs found."), 16, MUTED);
             empty.setPadding(dp(8), dp(28), dp(8), dp(28));
             songList.addView(empty);
             return;
@@ -1481,7 +1708,7 @@ public class MainActivity extends Activity {
         songList.addView(heading(heading));
 
         if (songs.isEmpty()) {
-            TextView empty = bodyText("No playable songs found.", 16, MUTED);
+            TextView empty = bodyText(tr("No playable songs found."), 16, MUTED);
             empty.setPadding(dp(8), dp(28), dp(8), dp(28));
             songList.addView(empty);
             return;
@@ -1517,9 +1744,12 @@ public class MainActivity extends Activity {
         scrollToTop();
 
         songList.addView(homeTabs());
+        if (homeTabRefreshFailed(currentHomeTab)) {
+            songList.addView(homeTabRefreshRow(currentHomeTab, !songs.isEmpty()));
+        }
 
         if (songs.isEmpty()) {
-            TextView empty = bodyText("No playable songs found.", 16, MUTED);
+            TextView empty = bodyText(tr("No playable songs found."), 16, MUTED);
             empty.setPadding(dp(8), dp(28), dp(8), dp(28));
             songList.addView(empty);
             return;
@@ -1548,7 +1778,7 @@ public class MainActivity extends Activity {
 
     private TextView homeTabButton(String text, String tab) {
         boolean active = tab.equals(currentHomeTab);
-        TextView button = bodyText(text, 14, active ? Color.WHITE : ACCENT);
+        TextView button = bodyText(tr(text), 14, active ? Color.WHITE : ACCENT);
         button.setGravity(Gravity.CENTER);
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setBackground(roundedTopDrawable(active ? ACCENT : Color.rgb(255, 240, 230)));
@@ -1568,6 +1798,54 @@ public class MainActivity extends Activity {
         return button;
     }
 
+    private boolean homeTabRefreshFailed(String tab) {
+        if ("rank".equals(tab)) {
+            return monthlyRankRefreshFailed;
+        }
+        if ("random".equals(tab)) {
+            return randomRefreshFailed;
+        }
+        return homeRefreshFailed;
+    }
+
+    private View homeTabRefreshRow(String tab, boolean hasCachedSongs) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(12), dp(12));
+        row.setBackgroundColor(CARD);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+        rowParams.setMargins(0, 0, 0, dp(12));
+        row.setLayoutParams(rowParams);
+
+        TextView message = bodyText(
+                tr(hasCachedSongs ? "Update timed out. Showing saved songs." : "Loading timed out. Please try again."),
+                14,
+                MUTED
+        );
+        message.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
+
+        boolean loading = "rank".equals(tab)
+                ? monthlyRankLoading
+                : ("random".equals(tab) ? randomLoading : homeLoading);
+        TextView refresh = actionButton("Refresh");
+        refresh.setEnabled(!loading);
+        refresh.setAlpha(loading ? 0.55f : 1f);
+        refresh.setOnClickListener(view -> {
+            if ("rank".equals(tab)) {
+                loadMonthlyRank(true, true);
+            } else if ("random".equals(tab)) {
+                loadRandomSongs();
+            } else {
+                loadHome(true);
+            }
+        });
+        LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(dp(104), dp(42));
+        refreshParams.setMargins(dp(12), 0, 0, 0);
+        row.addView(refresh, refreshParams);
+        return row;
+    }
+
     private GradientDrawable roundedTopDrawable(int color) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
@@ -1576,7 +1854,7 @@ public class MainActivity extends Activity {
         return drawable;
     }
 
-    private void renderMenuItems(String heading, List<MenuListItem> items, int fallbackIconRes) {
+    private void renderMenuItems(String heading, String action, List<MenuListItem> items, int fallbackIconRes) {
         progressBar.setVisibility(View.GONE);
         showingDetail = false;
         showingHomeTabs = false;
@@ -1587,13 +1865,13 @@ public class MainActivity extends Activity {
         songList.removeAllViews();
         songLoadingViews.clear();
         scrollToTop();
-        songList.addView(heading(heading));
+        songList.addView(menuListTitleRow(heading, action, fallbackIconRes));
         if (!items.isEmpty() && "tourism".equals(items.get(0).type)) {
             songList.addView(mapIntroRow());
         }
 
         if (items.isEmpty()) {
-            TextView empty = bodyText("No data yet.", 16, MUTED);
+            TextView empty = bodyText(tr("No data yet."), 16, MUTED);
             empty.setPadding(dp(8), dp(28), dp(8), dp(28));
             songList.addView(empty);
             return;
@@ -1610,6 +1888,30 @@ public class MainActivity extends Activity {
             }
         }
         addResponsiveItems(rows);
+    }
+
+    private View menuListTitleRow(String titleText, String action, int fallbackIconRes) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+        rowParams.setMargins(0, 0, 0, dp(10));
+        row.setLayoutParams(rowParams);
+
+        TextView title = bodyText(tr(titleText), 22, TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(2), 0, dp(12), 0);
+        row.addView(title, new LinearLayout.LayoutParams(0, dp(44), 1));
+
+        ImageButton refresh = new ImageButton(this);
+        refresh.setImageResource(R.drawable.refresh);
+        refresh.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        refresh.setPadding(dp(10), dp(10), dp(10), dp(10));
+        refresh.setBackgroundColor(ACCENT);
+        refresh.setContentDescription(tr("Refresh") + " " + tr(titleText));
+        refresh.setOnClickListener(view -> loadMenuItems(titleText, action, fallbackIconRes, true));
+        row.addView(refresh, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        return row;
     }
 
     private View menuListItemRow(MenuListItem item, int fallbackIconRes) {
@@ -1670,7 +1972,7 @@ public class MainActivity extends Activity {
     }
 
     private View mapIntroRow() {
-        TextView map = bodyText("World map · choose a country to hear music by region", 15, Color.WHITE);
+        TextView map = bodyText(tr("World map · choose a country to hear music by region"), 15, Color.WHITE);
         map.setGravity(Gravity.CENTER);
         map.setTypeface(Typeface.DEFAULT_BOLD);
         map.setPadding(dp(14), 0, dp(14), 0);
@@ -1694,6 +1996,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderPlaylistScreen() {
+        setActiveBottomMenu("playlist");
         progressBar.setVisibility(View.GONE);
         showingDetail = false;
         showingHomeTabs = false;
@@ -1712,10 +2015,10 @@ public class MainActivity extends Activity {
         LinearLayout back = backButton("Music List");
         back.setOnClickListener(view -> loadHome());
         songList.addView(back);
-        songList.addView(heading("Playlist"));
+        songList.addView(heading(tr("Playlist")));
 
         if (currentSongs.isEmpty()) {
-            TextView empty = bodyText("No songs in this playlist yet.", 16, MUTED);
+            TextView empty = bodyText(tr("No songs in this playlist yet."), 16, MUTED);
             empty.setPadding(dp(8), dp(28), dp(8), dp(28));
             songList.addView(empty);
             return;
@@ -1730,7 +2033,7 @@ public class MainActivity extends Activity {
 
     private void loadArtistDetail(String artistId) {
         if (artistId == null || artistId.trim().isEmpty()) {
-            Toast.makeText(this, "Artist information is not available.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("Artist information is not available."), Toast.LENGTH_SHORT).show();
             return;
         }
         progressBar.setVisibility(View.VISIBLE);
@@ -1776,7 +2079,7 @@ public class MainActivity extends Activity {
         songList.addView(avatar, avatarParams);
         imageLoader.load(artist.avatar, avatar);
 
-        songList.addView(heading(artist.name.isEmpty() ? "Artists" : artist.name));
+        songList.addView(heading(artist.name.isEmpty() ? tr("Artists") : artist.name));
         TagFlowLayout tags = new TagFlowLayout(this, dp(8), dp(8));
         tags.setPadding(0, dp(4), 0, dp(8));
         addTag(tags, "Songs", artist.songCount > 0 ? String.valueOf(artist.songCount) : String.valueOf(songs.size()));
@@ -1792,7 +2095,7 @@ public class MainActivity extends Activity {
 
         songList.addView(sectionTitle("Artist songs"));
         if (songs.isEmpty()) {
-            TextView empty = bodyText("This artist has no songs yet.", 16, MUTED);
+            TextView empty = bodyText(tr("This artist has no songs yet."), 16, MUTED);
             empty.setPadding(dp(8), dp(18), dp(8), dp(24));
             songList.addView(empty);
             return;
@@ -1977,10 +2280,30 @@ public class MainActivity extends Activity {
         });
         songList.addView(back);
 
+        boolean landscape = isLandscapeLayout();
         FrameLayout coverFrame = new FrameLayout(this);
-        LinearLayout.LayoutParams coverParams = new LinearLayout.LayoutParams(-1, dp(320));
-        coverParams.setMargins(0, 0, 0, dp(16));
-        songList.addView(coverFrame, coverParams);
+        LinearLayout detailColumn;
+        if (landscape) {
+            LinearLayout detailRow = new LinearLayout(this);
+            detailRow.setOrientation(LinearLayout.HORIZONTAL);
+            detailRow.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+            rowParams.setMargins(0, 0, 0, dp(16));
+            songList.addView(detailRow, rowParams);
+
+            LinearLayout.LayoutParams coverParams = new LinearLayout.LayoutParams(0, dp(320), 1);
+            coverParams.setMargins(0, 0, dp(18), 0);
+            detailRow.addView(coverFrame, coverParams);
+
+            detailColumn = new LinearLayout(this);
+            detailColumn.setOrientation(LinearLayout.VERTICAL);
+            detailRow.addView(detailColumn, new LinearLayout.LayoutParams(0, -2, 1));
+        } else {
+            LinearLayout.LayoutParams coverParams = new LinearLayout.LayoutParams(-1, dp(320));
+            coverParams.setMargins(0, 0, 0, dp(16));
+            songList.addView(coverFrame, coverParams);
+            detailColumn = songList;
+        }
 
         ImageView cover = new ImageView(this);
         cover.setBackgroundColor(Color.rgb(255, 226, 209));
@@ -1995,13 +2318,13 @@ public class MainActivity extends Activity {
         waveParams.setMargins(0, 0, dp(14), dp(14));
         coverFrame.addView(detailWaveView, waveParams);
 
-        songList.addView(heading(song.name));
-        songList.addView(songTagFlow(song));
+        detailColumn.addView(heading(song.name));
+        detailColumn.addView(songTagFlow(song));
 
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         actions.setPadding(0, dp(12), 0, dp(16));
-        songList.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        detailColumn.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout play = iconActionButton("Play song", R.drawable.play);
         detailPlayIcon = (ImageView) play.getChildAt(0);
@@ -2028,14 +2351,10 @@ public class MainActivity extends Activity {
 
         LinearLayout export = iconActionButton("Export MP3", android.R.drawable.stat_sys_download_done);
         LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(-1, dp(48));
-        exportParams.setMargins(0, 0, 0, dp(16));
-        songList.addView(export, exportParams);
+        exportParams.setMargins(0, 0, 0, landscape ? 0 : dp(16));
+        detailColumn.addView(export, exportParams);
         export.setOnClickListener(view -> monetizationManager.runAfterRewarded(() -> startMp3Export(song)));
 
-        if (!song.description.isEmpty()) {
-            songList.addView(sectionTitle("Description"));
-            songList.addView(bodyText(song.description, 15, MUTED));
-        }
         if (!song.lyrics.trim().isEmpty()) {
             songList.addView(sectionTitle("Lyrics"));
             TextView lyrics = bodyText(song.lyrics.replace("\\n", "\n"), 15, TEXT);
@@ -2066,7 +2385,7 @@ public class MainActivity extends Activity {
             String artistId = i < artistIds.length ? artistIds[i].trim() : "";
             addTag(tags, "Artist", artistName, R.drawable.singer, view -> {
                 if (artistId.isEmpty()) {
-                    Toast.makeText(this, "Artist information is not available.", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, tr("Artist information is not available."), Toast.LENGTH_SHORT).show();
                     return;
                 }
                 loadArtistDetail(artistId);
@@ -2093,7 +2412,7 @@ public class MainActivity extends Activity {
             return;
         }
         int tagColor = Color.rgb(138, 31, 17);
-        TextView tag = bodyText(label + ": " + value, 13, tagColor);
+        TextView tag = bodyText(tr(label) + ": " + value, 13, tagColor);
         tag.setTypeface(Typeface.DEFAULT_BOLD);
         tag.setPadding(dp(10), 0, dp(10), 0);
         tag.setGravity(Gravity.CENTER);
@@ -2149,14 +2468,14 @@ public class MainActivity extends Activity {
     }
 
     private TextView sectionTitle(String text) {
-        TextView view = bodyText(text, 18, TEXT);
+        TextView view = bodyText(tr(text), 18, TEXT);
         view.setTypeface(Typeface.DEFAULT_BOLD);
         view.setPadding(0, dp(18), 0, dp(4));
         return view;
     }
 
     private TextView actionButton(String text) {
-        TextView view = bodyText(text, 15, Color.WHITE);
+        TextView view = bodyText(tr(text), 15, Color.WHITE);
         view.setGravity(Gravity.CENTER);
         view.setTypeface(Typeface.DEFAULT_BOLD);
         view.setBackgroundColor(ACCENT);
@@ -2175,7 +2494,7 @@ public class MainActivity extends Activity {
         icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         button.addView(icon, new LinearLayout.LayoutParams(dp(18), dp(18)));
 
-        TextView label = bodyText(text, 15, Color.WHITE);
+        TextView label = bodyText(tr(text), 15, Color.WHITE);
         label.setTypeface(Typeface.DEFAULT_BOLD);
         label.setPadding(dp(8), 0, 0, 0);
         button.addView(label);
@@ -2214,7 +2533,7 @@ public class MainActivity extends Activity {
         panelBackground.setCornerRadii(new float[]{dp(22), dp(22), dp(22), dp(22), 0, 0, 0, 0});
         panel.setBackground(panelBackground);
 
-        TextView title = bodyText("Loop Mode", 21, TEXT);
+        TextView title = bodyText(tr("Loop Mode"), 21, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(dp(4), 0, 0, dp(12));
         panel.addView(title);
@@ -2250,10 +2569,10 @@ public class MainActivity extends Activity {
             textBox.setPadding(dp(12), 0, 0, 0);
             row.addView(textBox, new LinearLayout.LayoutParams(0, -2, 1));
 
-            TextView name = bodyText(titles[i], 16, selected ? ACCENT : TEXT);
+            TextView name = bodyText(tr(titles[i]), 16, selected ? ACCENT : TEXT);
             name.setTypeface(Typeface.DEFAULT_BOLD);
             textBox.addView(name);
-            TextView description = bodyText(descriptions[i], 13, MUTED);
+            TextView description = bodyText(tr(descriptions[i]), 13, MUTED);
             description.setPadding(0, dp(3), 0, 0);
             textBox.addView(description);
 
@@ -2515,7 +2834,7 @@ public class MainActivity extends Activity {
     private void updateNowPlaying(Song song) {
         currentPlayingSong = song;
         if (song == null) {
-            nowPlayingTitleView.setText("Choose a song to play");
+            nowPlayingTitleView.setText(tr("Choose a song to play"));
             nowPlayingArtistView.setText("Heart Beat Play");
         } else {
             nowPlayingTitleView.setText(song.name);
@@ -2526,7 +2845,7 @@ public class MainActivity extends Activity {
 
     private void addToPlaylist(Song song) {
         if (song == null || !song.canPlay()) {
-            Toast.makeText(this, "This song has no playable audio file.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("This song has no playable audio file."), Toast.LENGTH_SHORT).show();
             return;
         }
         boolean currentAdded = false;
@@ -2591,6 +2910,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String formatPlaybackTime(long milliseconds) {
+        long totalSeconds = Math.max(0L, milliseconds) / 1000L;
+        long hours = totalSeconds / 3600L;
+        long minutes = (totalSeconds % 3600L) / 60L;
+        long seconds = totalSeconds % 60L;
+        return hours > 0L
+                ? String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+                : String.format(Locale.US, "%02d:%02d", minutes, seconds);
+    }
+
     private void updatePlaylistButtons() {
         int visibility = playlistManager.isPlaylistActive() && !playlistManager.playlistItems().isEmpty()
                 ? View.VISIBLE : View.GONE;
@@ -2629,6 +2958,9 @@ public class MainActivity extends Activity {
         }
         playbackProgressBar.setVisibility(View.GONE);
         playbackPositionBar.setProgress(0);
+        if (playbackTimeView != null) {
+            playbackTimeView.setText("00:00 / 00:00");
+        }
         playerBar.setVisibility(View.GONE);
         playlistManager.setSingle(null);
         updateNowPlaying(null);
@@ -2639,7 +2971,7 @@ public class MainActivity extends Activity {
 
     private void showCurrentPlayingDetail() {
         if (currentPlayingSong == null) {
-            Toast.makeText(this, "No song is currently playing.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("No song is currently playing."), Toast.LENGTH_SHORT).show();
             return;
         }
         int index = findSongIndex(currentPlayingSong.id);
@@ -2670,7 +3002,7 @@ public class MainActivity extends Activity {
 
     private void startMp3Export(Song song) {
         if (song == null || !song.canPlay()) {
-            Toast.makeText(this, "This song has no MP3 file to export.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("This song has no MP3 file to export."), Toast.LENGTH_SHORT).show();
             return;
         }
         String fileName = song.name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
@@ -2689,12 +3021,12 @@ public class MainActivity extends Activity {
             startActivityForResult(intent, EXPORT_MP3_REQUEST);
         } catch (ActivityNotFoundException e) {
             pendingExportSong = null;
-            Toast.makeText(this, "No file browser is available.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("No file browser is available."), Toast.LENGTH_LONG).show();
         }
     }
 
     private void exportMp3(Song song, Uri destination) {
-        Toast.makeText(this, "Exporting MP3...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("Exporting MP3..."), Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             HttpURLConnection connection = null;
             try {
@@ -2718,7 +3050,7 @@ public class MainActivity extends Activity {
                     }
                     output.flush();
                 }
-                runOnUiThread(() -> Toast.makeText(this, "MP3 exported successfully.", Toast.LENGTH_LONG).show());
+                runOnUiThread(() -> Toast.makeText(this, tr("MP3 exported successfully."), Toast.LENGTH_LONG).show());
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(this,
                         e.getMessage() == null ? "Could not export the MP3 file." : e.getMessage(),
@@ -2744,7 +3076,16 @@ public class MainActivity extends Activity {
     }
 
     private void showRatePrompt() {
-        if (ratePromptVisible || isFinishing() || appPrefs.getBoolean("rate_prompt_completed", false)) {
+        showRatePrompt(false);
+    }
+
+    void showRatePromptFromMenu() {
+        showRatePrompt(true);
+    }
+
+    private void showRatePrompt(boolean force) {
+        if (ratePromptVisible || isFinishing()
+                || (!force && appPrefs.getBoolean("rate_prompt_completed", false))) {
             return;
         }
         ratePromptVisible = true;
@@ -2760,12 +3101,12 @@ public class MainActivity extends Activity {
         TextView stars = bodyText("★★★★★", 24, ACCENT);
         stars.setGravity(Gravity.CENTER);
         panel.addView(stars);
-        TextView title = bodyText("Enjoying Heartbeat Music?", 19, TEXT);
+        TextView title = bodyText(tr("Enjoying Heartbeat Music?"), 19, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(4), 0, dp(5));
         panel.addView(title);
-        TextView message = bodyText("Your 5-star review helps more music lovers find the app.", 14, MUTED);
+        TextView message = bodyText(tr("Your 5-star review helps more music lovers find the app."), 14, MUTED);
         message.setGravity(Gravity.CENTER);
         message.setPadding(0, 0, 0, dp(14));
         panel.addView(message);

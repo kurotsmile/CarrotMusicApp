@@ -2,6 +2,8 @@ plugins {
     id "com.android.application"
 }
 
+import groovy.json.JsonSlurper
+
 def keystorePropsFile = rootProject.file("keystore.properties")
 def keystoreProps = new Properties()
 if (keystorePropsFile.exists()) {
@@ -23,7 +25,7 @@ android {
         applicationId "com.carrotstore.heartbeatmusic"
         minSdk 24
         targetSdk 36
-        versionCode 8
+        versionCode 9
         versionName "1.0.0"
         buildConfigField "String", "MUSIC_API_BASE", "\"https://heartbeatplay.com/api.php\""
         buildConfigField "String", "REMOVE_ADS_PRODUCT_ID", "\"com.carrotstore.heartbeatmusic.removeads\""
@@ -90,4 +92,67 @@ dependencies {
     mobileImplementation "com.android.billingclient:billing:9.1.0"
     mobileImplementation "com.google.android.libraries.ads.mobile.sdk:ads-mobile-sdk:1.6.0"
     mobileImplementation "com.google.android.ump:user-messaging-platform:4.0.0"
+}
+
+tasks.register("verifyUiLabelManifest") {
+    group = "verification"
+    description = "Validates the HeartbeatPlay app UI-label manifest against translated Java literals."
+    doLast {
+        File manifestFile = new File(rootProject.projectDir.parentFile, "CarrotMusic/app-ui-labels.json")
+        if (!manifestFile.isFile()) {
+            throw new GradleException("Missing HeartbeatPlay UI-label manifest: ${manifestFile}")
+        }
+        def manifest = new JsonSlurper().parse(manifestFile)
+        if (manifest.app_key != "heartbeat_music" || manifest.full_snapshot != true || !(manifest.labels instanceof List)) {
+            throw new GradleException("Invalid HeartbeatPlay UI-label manifest header.")
+        }
+
+        Set<String> keys = new LinkedHashSet<>()
+        Set<String> defaults = new LinkedHashSet<>()
+        manifest.labels.each { label ->
+            String key = (label.key ?: "").toString()
+            String fallback = (label.default ?: "").toString()
+            if (!(key ==~ /music_app\.[a-z0-9._-]+/) || fallback.trim().isEmpty()) {
+                throw new GradleException("Invalid UI label entry: ${key}")
+            }
+            if (!keys.add(key)) {
+                throw new GradleException("Duplicate UI label key: ${key}")
+            }
+            if (!defaults.add(fallback)) {
+                throw new GradleException("Duplicate UI label default: ${fallback}")
+            }
+        }
+
+        Set<String> missingDefaults = new TreeSet<>()
+        fileTree("src/main/java") { include "**/*.java" }.each { sourceFile ->
+            String source = sourceFile.getText("UTF-8")
+            List patterns = [
+                    /tr\("([^"\\]*(?:\\.[^"\\]*)*)"\)/,
+                    /(?:actionButton|iconActionButton|profileActionButton|profileInput|sectionTitle|backButton|showListLoading|loadingRow)\("([^"\\]*(?:\\.[^"\\]*)*)"\s*(?:,|\))/
+            ]
+            if (sourceFile.name.endsWith("MenuAction.java")) {
+                patterns.add(/return\s+"([^"\\]*(?:\\.[^"\\]*)*)"\s*;/)
+            }
+            patterns.each { pattern ->
+                def matcher = source =~ pattern
+                matcher.each { match ->
+                    String fallback = match[1]
+                            .replace('\\"', '"')
+                            .replace('\\n', '\n')
+                            .replace('\\t', '\t')
+                            .replace('\\\\', '\\')
+                    if (!defaults.contains(fallback)) {
+                        missingDefaults.add(fallback)
+                    }
+                }
+            }
+        }
+        if (!missingDefaults.isEmpty()) {
+            throw new GradleException("UI labels missing from manifest: ${missingDefaults.join(', ')}")
+        }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn tasks.named("verifyUiLabelManifest")
 }
