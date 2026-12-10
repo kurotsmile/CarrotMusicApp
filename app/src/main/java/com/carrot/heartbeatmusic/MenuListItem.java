@@ -8,6 +8,7 @@ public class MenuListItem {
     public final String subtitle;
     public final String avatar;
     public final String type;
+    public final String url;
 
     public MenuListItem(JSONObject json) {
         id = json.optString("id");
@@ -15,5 +16,6 @@ public class MenuListItem {
         subtitle = json.optString("subtitle");
         avatar = json.optString("avatar");
         type = json.optString("type");
+        url = json.optString("url");
     }
 }

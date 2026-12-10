@@ -2,6 +2,7 @@ package com.carrot.heartbeatmusic;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
@@ -17,6 +18,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -282,6 +284,7 @@ public class MainActivity extends Activity {
         if (monetizationManager.isAvailable()) {
             menuActions.add(new RemoveAdsMenuAction());
         }
+        menuActions.add(new OtherApplicationsMenuAction());
     }
 
     private void buildUi() {
@@ -694,12 +697,15 @@ public class MainActivity extends Activity {
         LinearLayout iconBox = new LinearLayout(this);
         iconBox.setGravity(Gravity.CENTER);
         boolean profileAction = action instanceof ProfileMenuAction;
+        boolean otherApplicationsAction = action instanceof OtherApplicationsMenuAction;
         iconBox.setBackgroundColor(profileAction && accountLoggedIn ? ACCENT : Color.rgb(16, 11, 9));
         row.addView(iconBox, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
         ImageView icon = new ImageView(this);
         icon.setImageResource(profileAction && accountLoggedIn ? R.drawable.user_login : action.iconRes());
-        icon.setColorFilter(action instanceof SleepTimerMenuAction && sleepTimerActive ? ACCENT : Color.WHITE);
+        if (!otherApplicationsAction) {
+            icon.setColorFilter(action instanceof SleepTimerMenuAction && sleepTimerActive ? ACCENT : Color.WHITE);
+        }
         icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         iconBox.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
 
@@ -721,11 +727,61 @@ public class MainActivity extends Activity {
             row.setTag(subtitleView);
         }
         row.setOnClickListener(view -> {
-            menuItemSelected[0] = true;
+            menuItemSelected[0] = !otherApplicationsAction;
             dialog.dismiss();
             action.open(this);
         });
         return row;
+    }
+
+    void showOtherApplicationsDialog(String heading, int iconRes) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(dp(16), dp(8), dp(16), 0);
+        scroll.addView(rows);
+
+        TextView status = bodyText(tr("Loading applications..."), 16, MUTED);
+        status.setPadding(dp(8), dp(16), dp(8), dp(16));
+        rows.addView(status);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(tr(heading))
+                .setIcon(iconRes)
+                .setView(scroll)
+                .setNegativeButton(tr("Close"), null)
+                .show();
+
+        repository.loadMenuItems("other_apps", currentLang, true, new MusicRepository.MenuItemCallback() {
+            @Override
+            public void onItems(List<MenuListItem> items) {
+                runOnUiThread(() -> {
+                    if (!dialog.isShowing() || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (items.isEmpty()) {
+                        status.setText(tr("No data yet."));
+                        return;
+                    }
+                    rows.removeView(status);
+                    for (MenuListItem item : items) {
+                        rows.addView(menuListItemRow(item, iconRes));
+                    }
+                    if ("tv".equals(BuildConfig.FLAVOR)) {
+                        rows.getChildAt(0).requestFocus();
+                    }
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                runOnUiThread(() -> {
+                    if (dialog.isShowing() && !isFinishing() && !isDestroyed()) {
+                        status.setText(tr("Could not load applications. Please try again."));
+                    }
+                });
+            }
+        });
     }
 
     void showProfileDialog() {
@@ -1829,6 +1885,14 @@ public class MainActivity extends Activity {
                 ? monthlyRankLoading
                 : ("random".equals(tab) ? randomLoading : homeLoading);
         TextView refresh = actionButton("Refresh");
+        Drawable refreshIcon = getDrawable(R.drawable.refresh);
+        if (refreshIcon != null) {
+            refreshIcon.setBounds(0, 0, dp(18), dp(18));
+            refresh.setCompoundDrawables(refreshIcon, null, null, null);
+            refresh.setCompoundDrawablePadding(dp(8));
+        }
+        refresh.setMinWidth(dp(104));
+        refresh.setPadding(dp(14), 0, dp(14), 0);
         refresh.setEnabled(!loading);
         refresh.setAlpha(loading ? 0.55f : 1f);
         refresh.setOnClickListener(view -> {
@@ -1840,7 +1904,7 @@ public class MainActivity extends Activity {
                 loadHome(true);
             }
         });
-        LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(dp(104), dp(42));
+        LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(-2, dp(42));
         refreshParams.setMargins(dp(12), 0, 0, 0);
         row.addView(refresh, refreshParams);
         return row;
@@ -1992,6 +2056,22 @@ public class MainActivity extends Activity {
             row.setOnClickListener(view -> loadSongsByFilter(item.title, "year_songs", item.id));
         } else if ("tourism".equals(item.type)) {
             row.setOnClickListener(view -> loadSongsByFilter("Travel: " + item.title, "country_songs", item.id));
+        } else if ("app".equals(item.type)) {
+            Uri url = Uri.parse(item.url);
+            if ("https".equals(url.getScheme()) && "carrot28.com".equalsIgnoreCase(url.getHost())) {
+                StateListDrawable background = new StateListDrawable();
+                background.addState(new int[]{android.R.attr.state_focused}, new ColorDrawable(Color.rgb(255, 226, 209)));
+                background.addState(new int[0], new ColorDrawable(CARD));
+                row.setBackground(background);
+                row.setFocusable(true);
+                row.setOnClickListener(view -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, url));
+                    } catch (ActivityNotFoundException e) {
+                        Toast.makeText(this, tr("No web browser is available."), Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
         }
     }
 
