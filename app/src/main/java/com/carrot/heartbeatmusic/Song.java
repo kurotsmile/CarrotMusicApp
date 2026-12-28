@@ -39,8 +39,31 @@ public class Song {
         viewCount = json.optInt("view_count", 0);
     }
 
+    public Song(String id, String name, String artist, String album, String avatar, String mp3) {
+        this.id = id;
+        this.name = name;
+        this.artist = artist;
+        this.artistId = "";
+        this.artistIds = "";
+        this.album = album;
+        this.genre = "";
+        this.year = "";
+        this.lang = "";
+        this.country = "";
+        this.avatar = avatar;
+        this.mp3 = mp3;
+        this.url = "";
+        this.description = "";
+        this.lyrics = "";
+        this.viewCount = 0;
+    }
+
     public boolean canPlay() {
         return mp3 != null && !mp3.trim().isEmpty();
+    }
+
+    public boolean isLocal() {
+        return mp3 != null && mp3.startsWith("content://");
     }
 
     public JSONObject toJson() {

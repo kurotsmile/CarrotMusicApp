@@ -18,12 +18,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class ImageLoader {
+    private final Context context;
     private final File cacheDirectory;
     private final LruCache<String, Bitmap> memoryCache;
     private final ConcurrentHashMap<String, Object> urlLocks = new ConcurrentHashMap<>();
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
 
     public ImageLoader(Context context) {
+        this.context = context.getApplicationContext();
         cacheDirectory = new File(context.getApplicationContext().getFilesDir(), "avatar_cache");
         if (!cacheDirectory.exists()) {
             cacheDirectory.mkdirs();
@@ -57,6 +59,10 @@ public class ImageLoader {
         });
     }
 
+    void rememberAvatar(String url, Bitmap preview) {
+        memoryCache.put(url, preview);
+    }
+
     public void prefetch(String url) {
         if (url == null || url.trim().isEmpty() || memoryCache.get(url) != null) {
             return;
@@ -65,6 +71,9 @@ public class ImageLoader {
     }
 
     public Uri cachedUri(String url) {
+        if (url != null && url.startsWith("content://")) {
+            return Uri.parse(url);
+        }
         File file = cacheFile(url);
         return file.isFile() && file.length() > 0L ? Uri.fromFile(file) : Uri.parse(url);
     }
@@ -79,6 +88,17 @@ public class ImageLoader {
             cached = memoryCache.get(url);
             if (cached != null) {
                 return cached;
+            }
+            if (url.startsWith("content://")) {
+                try (InputStream input = context.getContentResolver().openInputStream(Uri.parse(url))) {
+                    Bitmap bitmap = input == null ? null : BitmapFactory.decodeStream(input);
+                    if (bitmap != null) {
+                        memoryCache.put(url, bitmap);
+                    }
+                    return bitmap;
+                } catch (Exception ignored) {
+                    return null;
+                }
             }
             File file = cacheFile(url);
             if (!file.isFile() || file.length() == 0L) {

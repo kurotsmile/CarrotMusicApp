@@ -7,6 +7,8 @@ import android.app.Dialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
+import android.content.ContentUris;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -19,12 +21,18 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.StateListDrawable;
+import android.location.Address;
+import android.location.Geocoder;
+import android.location.LocationManager;
 import android.net.Uri;
+import androidx.core.os.CancellationSignal;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Environment;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -48,6 +56,8 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.content.FileProvider;
+import androidx.core.location.LocationManagerCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.Player;
@@ -58,6 +68,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.InputStream;
@@ -65,15 +76,28 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.function.Consumer;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 public class MainActivity extends Activity {
+    private static final int MUSIC_PAGE_SIZE = 12;
     private static final int VOICE_SEARCH_REQUEST = 42;
     private static final int EXPORT_MP3_REQUEST = 43;
+    private static final int AUDIO_PERMISSION_REQUEST = 44;
+    private static final int ADD_DEVICE_AUDIO_REQUEST = 45;
+    private static final int AVATAR_CAMERA = 46;
+    private static final int AVATAR_PICKER = 47;
+    private static final int PROFILE_LOCATION = 48;
+    private ProfileMedia profileMedia;
+    private static final String PLAY_PACKAGE = "com.carrotstore.heartbeatmusic";
+    private static final String PLAY_URL = "https://play.google.com/store/apps/details?id=" + PLAY_PACKAGE;
     private static final String PREF_LOCAL_PLAYLIST = "local_playlist";
+    private static final String PREF_ADDED_DEVICE_SONGS = "added_device_songs";
     private static final String PREF_OFFLINE_DOWNLOAD_PREFIX = "offline_download_";
     private static final int[] SLEEP_TIMER_MINUTES = new int[]{5, 15, 30, 60, 120, 180};
     private static final int LOOP_MODE_OFF = 0;
@@ -91,11 +115,19 @@ public class MainActivity extends Activity {
     private MusicRepository repository;
     private MonetizationManager monetizationManager;
     private ImageLoader imageLoader;
-    private final PlaylistManager playlistManager = new PlaylistManager();
+    private final PlaylistManager localPlaylist = new PlaylistManager();
+    private final Map<String, PlaylistManager> categories = new LinkedHashMap<>();
+    private String localCategory = "";
+    private CloudPlaylist cloudPlaylist;
+    private int playingCloudId;
+    private PlaylistManager playlistManager = localPlaylist;
     private final List<Song> currentSongs = new ArrayList<>();
     private final List<Song> homeSongs = new ArrayList<>();
-    private final List<Song> monthlyRankSongs = new ArrayList<>();
+    private final List<Song> deviceSongs = new ArrayList<>();
+    private final List<Song> addedDeviceSongs = new ArrayList<>();
+    private final List<Song> scannedDeviceSongs = new ArrayList<>();
     private final List<Song> randomSongs = new ArrayList<>();
+    private final Map<String, Song> songDetails = new HashMap<>();
     private final Map<String, List<ImageView>> songLoadingViews = new HashMap<>();
     private final List<MusicLanguage> languages = new ArrayList<>();
     private final List<MusicMenuAction> menuActions = new ArrayList<>();
@@ -132,6 +164,9 @@ public class MainActivity extends Activity {
     private Song currentPlayingSong = null;
     private Song pendingExportSong = null;
     private String loadingSongId = "";
+    private String pendingSongDetailId = "";
+    private Artist currentArtistDetail = null;
+    private MenuListItem currentGenreDetail = null;
     private SharedPreferences appPrefs;
     private UiLabelManager uiLabels;
     private DownloadManager downloadManager;
@@ -146,14 +181,23 @@ public class MainActivity extends Activity {
     private boolean currentListHasHomeBack = false;
     private boolean searchLoading = false;
     private boolean homeLoading = false;
-    private boolean monthlyRankLoading = false;
+    private boolean deviceLoading = false;
     private boolean randomLoading = false;
     private boolean homeRefreshFailed = false;
-    private boolean monthlyRankRefreshFailed = false;
+    private boolean deviceRefreshFailed = false;
     private boolean randomRefreshFailed = false;
+    private boolean homeHasMore = true;
+    private boolean deviceHasMore = true;
+    private boolean deviceScanStarted = false;
+    private boolean randomHasMore = true;
+    private String randomListSeed = "";
+    private int homeNextOffset = MUSIC_PAGE_SIZE;
+    private int deviceNextOffset = 0;
+    private int randomNextOffset = MUSIC_PAGE_SIZE;
     private boolean accountLoggedIn = false;
     private String accountName = "";
     private String accountEmail = "";
+    private String accountAvatar = "";
     private boolean sleepTimerActive = false;
     private boolean sleepTimerExitApp = false;
     private boolean ratePromptVisible = false;
@@ -223,6 +267,7 @@ public class MainActivity extends Activity {
         appPrefs = getSharedPreferences("heartbeat_music_app", MODE_PRIVATE);
         downloadManager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
         restoreLocalPlaylist();
+        restoreAddedDeviceSongs();
         monetizationManager = new MonetizationManager(this, appPrefs);
         monetizationManager.start();
         currentLang = appPrefs.getString("selected_lang", "en");
@@ -230,6 +275,7 @@ public class MainActivity extends Activity {
         accountLoggedIn = appPrefs.getBoolean("account_logged_in", false);
         accountName = appPrefs.getString("account_name", "");
         accountEmail = appPrefs.getString("account_email", "");
+        if (accountLoggedIn) accountAvatar = appPrefs.getString("account_avatar", "");
         loopMode = Math.max(LOOP_MODE_OFF, Math.min(LOOP_MODE_SHUFFLE,
                 appPrefs.getInt("loop_mode", LOOP_MODE_ALL)));
         setupMenuActions();
@@ -280,6 +326,7 @@ public class MainActivity extends Activity {
         if ("mobile".equals(BuildConfig.FLAVOR)) {
             menuActions.add(new RateMenuAction());
         }
+        menuActions.add(new ShareAppMenuAction());
         menuActions.add(new SleepTimerMenuAction());
         if (monetizationManager.isAvailable()) {
             menuActions.add(new RemoveAdsMenuAction());
@@ -400,6 +447,17 @@ public class MainActivity extends Activity {
         page.addView(progressBar, new LinearLayout.LayoutParams(-1, dp(3)));
 
         mainScrollView = new ScrollView(this);
+        mainScrollView.setOnScrollChangeListener((view, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (scrollY > oldScrollY && mainScrollView.getChildCount() > 0
+                    && mainScrollView.getChildAt(0).getBottom() - (mainScrollView.getHeight() + scrollY) <= dp(180)) {
+                View first = songList.getChildAt(0);
+                if (first != null && first.getTag() instanceof MenuPager) {
+                    ((MenuPager) first.getTag()).load();
+                } else {
+                    loadNextHomeTabPage();
+                }
+            }
+        });
         songList = new LinearLayout(this);
         songList.setOrientation(LinearLayout.VERTICAL);
         songList.setPadding(dp(14), dp(14), dp(14), dp(14));
@@ -587,6 +645,8 @@ public class MainActivity extends Activity {
     }
 
     private void setActiveBottomMenu(String key) {
+        pendingSongDetailId = "";
+        refreshSongLoadingViews();
         activeBottomMenu = key;
         String visibleKey = !isLandscapeLayout() && ("genres".equals(key) || "travel".equals(key)) ? "menu" : key;
         for (Map.Entry<String, ImageView> entry : bottomMenuIcons.entrySet()) {
@@ -615,6 +675,10 @@ public class MainActivity extends Activity {
             if (index >= 0) {
                 showSongDetail(currentSongs.get(index), index);
             }
+        } else if (showingDetail && currentArtistDetail != null) {
+            renderArtistDetail(currentArtistDetail, new ArrayList<>(currentSongs));
+        } else if (showingDetail && currentGenreDetail != null) {
+            renderGenreDetail(currentGenreDetail, new ArrayList<>(currentSongs));
         }
     }
 
@@ -694,8 +758,7 @@ public class MainActivity extends Activity {
         params.setMargins(0, 0, 0, dp(10));
         row.setLayoutParams(params);
 
-        LinearLayout iconBox = new LinearLayout(this);
-        iconBox.setGravity(Gravity.CENTER);
+        FrameLayout iconBox = new FrameLayout(this);
         boolean profileAction = action instanceof ProfileMenuAction;
         boolean otherApplicationsAction = action instanceof OtherApplicationsMenuAction;
         iconBox.setBackgroundColor(profileAction && accountLoggedIn ? ACCENT : Color.rgb(16, 11, 9));
@@ -707,7 +770,8 @@ public class MainActivity extends Activity {
             icon.setColorFilter(action instanceof SleepTimerMenuAction && sleepTimerActive ? ACCENT : Color.WHITE);
         }
         icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        iconBox.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        iconBox.addView(icon, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        if (profileAction && accountLoggedIn) bindAccountAvatar(iconBox, dialog, false);
 
         LinearLayout textBox = new LinearLayout(this);
         textBox.setOrientation(LinearLayout.VERTICAL);
@@ -752,9 +816,9 @@ public class MainActivity extends Activity {
                 .setNegativeButton(tr("Close"), null)
                 .show();
 
-        repository.loadMenuItems("other_apps", currentLang, true, new MusicRepository.MenuItemCallback() {
+        repository.loadMenuItems("other_apps", currentLang, true, 0, 0, new MusicRepository.MenuItemCallback() {
             @Override
-            public void onItems(List<MenuListItem> items) {
+            public void onItems(List<MenuListItem> items, boolean hasMore) {
                 runOnUiThread(() -> {
                     if (!dialog.isShowing() || isFinishing() || isDestroyed()) {
                         return;
@@ -784,11 +848,68 @@ public class MainActivity extends Activity {
         });
     }
 
-    void showProfileDialog() {
-        showProfileDialog(false);
+    private String profileAvatarUrl(JSONObject user) {
+        String value = user.isNull("avatar") ? "" : user.optString("avatar").trim();
+        if (value.isEmpty()) return "";
+        try {
+            URL url = new URL(new URL(BuildConfig.MUSIC_API_BASE), value);
+            return "https".equals(url.getProtocol()) ? url.toString() : "";
+        } catch (java.net.MalformedURLException ignored) {
+            return "";
+        }
     }
 
-    private void showProfileDialog(boolean registerMode) {
+    private void bindAccountAvatar(FrameLayout container, Dialog owner, boolean refresh) {
+        // Keep the original icon underneath until the photo is actually available.
+        ImageView photo = new ImageView(this);
+        photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        photo.setContentDescription(tr("Avatar"));
+        container.addView(photo, new FrameLayout.LayoutParams(-1, -1));
+        imageLoader.load(accountAvatar, photo);
+        if (!refresh && appPrefs.contains("account_avatar")) return;
+        String email = accountEmail;
+        repository.requestProfile(null, (result, expired, error) -> runOnUiThread(() -> {
+            if (!owner.isShowing() || !accountLoggedIn || !email.equals(accountEmail)
+                    || isFinishing() || isDestroyed() || result == null) return;
+            JSONObject user = result.optJSONObject("user");
+            if (user == null) return;
+            String url = profileAvatarUrl(user);
+            appPrefs.edit().putString("account_avatar", url).apply();
+            if (url.equals(accountAvatar)) return;
+            accountAvatar = url;
+            photo.setTag(null);
+            photo.setImageDrawable(null);
+            imageLoader.load(url, photo);
+        }));
+    }
+
+    private void clearAccount() {
+        accountLoggedIn = false;
+        accountName = "";
+        accountEmail = "";
+        accountAvatar = "";
+        appPrefs.edit()
+                .remove("account_avatar")
+                .putBoolean("account_logged_in", false)
+                .remove("account_name")
+                .remove("account_email")
+                .apply();
+        repository.clearSession();
+        if (playlistManager != localPlaylist && !categories.containsValue(playlistManager)) {
+            stopAndHidePlayer();
+            playlistManager = localPlaylist;
+        }
+        if (cloudPlaylist != null) {
+            cloudPlaylist = null;
+            if ("Playlist".equals(lastHeading)) renderPlaylistScreen();
+        }
+    }
+
+    void showProfileDialog() {
+        showProfileDialog(false, null);
+    }
+
+    private void showProfileDialog(boolean registerMode, Runnable afterLogin) {
         Dialog dialog = new Dialog(this);
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -799,9 +920,14 @@ public class MainActivity extends Activity {
         logo.setImageResource(R.drawable.carrot_28);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(-1, dp(72));
+        FrameLayout portrait = new FrameLayout(this);
+        portrait.addView(logo, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(accountLoggedIn ? dp(96) : -1,
+                accountLoggedIn ? dp(96) : dp(72));
+        logoParams.gravity = Gravity.CENTER_HORIZONTAL;
         logoParams.setMargins(0, 0, 0, dp(10));
-        panel.addView(logo, logoParams);
+        panel.addView(portrait, logoParams);
+        if (accountLoggedIn) bindAccountAvatar(portrait, dialog, true);
 
         TextView title = bodyText(tr(accountLoggedIn ? "Profile" : (registerMode ? "Create account" : "Sign in")), 21, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -818,6 +944,15 @@ public class MainActivity extends Activity {
             email.setGravity(Gravity.CENTER);
             email.setPadding(0, dp(4), 0, dp(16));
             panel.addView(email);
+
+            TextView edit = profileActionButton("Edit Profile", ACCENT, Color.WHITE);
+            LinearLayout.LayoutParams editParams = new LinearLayout.LayoutParams(-1, dp(46));
+            editParams.setMargins(0, 0, 0, dp(16));
+            panel.addView(edit, editParams);
+            edit.setOnClickListener(view -> {
+                dialog.dismiss();
+                loadProfileEditor();
+            });
 
             TextView cloudTitle = bodyText(tr("Cloud playlists"), 16, ACCENT);
             cloudTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -838,8 +973,25 @@ public class MainActivity extends Activity {
                             return;
                         }
                         for (CloudPlaylist playlist : playlists) {
-                            cloudList.addView(cloudPlaylistRow(playlist));
+                            View row = cloudPlaylistRow(playlist);
+                            row.setFocusable(true);
+                            row.setOnClickListener(view -> {
+                                dialog.dismiss();
+                                cloudPlaylist = playlist;
+                                renderPlaylistScreen();
+                            });
+                            cloudList.addView(row);
                         }
+                    });
+                }
+
+                @Override
+                public void onSessionExpired() {
+                    runOnUiThread(() -> {
+                        if (!dialog.isShowing()) return;
+                        dialog.dismiss();
+                        clearAccount();
+                        showProfileDialog();
                     });
                 }
 
@@ -857,15 +1009,7 @@ public class MainActivity extends Activity {
             logoutParams.setMargins(0, dp(16), 0, 0);
             panel.addView(logout, logoutParams);
             logout.setOnClickListener(view -> {
-                accountLoggedIn = false;
-                accountName = "";
-                accountEmail = "";
-                appPrefs.edit()
-                        .putBoolean("account_logged_in", false)
-                        .remove("account_name")
-                        .remove("account_email")
-                        .apply();
-                repository.clearSession();
+                clearAccount();
                 dialog.dismiss();
                 Toast.makeText(this, tr("Signed out."), Toast.LENGTH_SHORT).show();
             });
@@ -882,11 +1026,11 @@ public class MainActivity extends Activity {
             tabs.addView(registerTab, registerTabParams);
             loginTab.setOnClickListener(view -> {
                 dialog.dismiss();
-                showProfileDialog(false);
+                showProfileDialog(false, afterLogin);
             });
             registerTab.setOnClickListener(view -> {
                 dialog.dismiss();
-                showProfileDialog(true);
+                showProfileDialog(true, afterLogin);
             });
 
             EditText nameInput = null;
@@ -939,13 +1083,16 @@ public class MainActivity extends Activity {
                             accountLoggedIn = true;
                             accountName = name == null ? "" : name;
                             accountEmail = email == null ? "" : email;
+                            accountAvatar = "";
                             appPrefs.edit()
+                                    .remove("account_avatar")
                                     .putBoolean("account_logged_in", true)
                                     .putString("account_name", accountName)
                                     .putString("account_email", accountEmail)
                                     .apply();
                             dialog.dismiss();
-                            showProfileDialog();
+                            if (afterLogin != null) afterLogin.run();
+                            else showProfileDialog();
                         });
                     }
 
@@ -966,7 +1113,10 @@ public class MainActivity extends Activity {
             });
         }
 
-        dialog.setContentView(panel);
+        ScrollView profileScroll = new ScrollView(this);
+        profileScroll.setFillViewport(true);
+        profileScroll.addView(panel);
+        dialog.setContentView(profileScroll);
         dialog.show();
         Window window = dialog.getWindow();
         if (window != null) {
@@ -974,6 +1124,333 @@ public class MainActivity extends Activity {
             window.setGravity(Gravity.END);
             window.setLayout(dp(330), WindowManager.LayoutParams.MATCH_PARENT);
         }
+    }
+
+    private void loadProfileEditor() {
+        AlertDialog loading = new AlertDialog.Builder(this).setMessage(tr("Loading profile..."))
+                .setNegativeButton(android.R.string.cancel, null).show();
+        repository.requestProfile(null, sessionResult(loading, this::loadProfileEditor, result -> {
+            JSONObject user = result.optJSONObject("user");
+            if (user == null) {
+                Toast.makeText(this, tr("Request failed. Please try again."), Toast.LENGTH_LONG).show();
+                return;
+            }
+            showProfileEditor(user);
+        }));
+    }
+
+    private EditText profileField(LinearLayout form, String label, String value, int type) {
+        TextView caption = bodyText(tr(label), 13, MUTED);
+        caption.setPadding(0, dp(12), 0, dp(4));
+        form.addView(caption);
+        EditText field = profileInput(label, type);
+        field.setMinHeight(dp(48));
+        field.setText(value);
+        field.setId(View.generateViewId());
+        caption.setLabelFor(field.getId());
+        form.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        return field;
+    }
+
+    private void showProfileEditor(JSONObject user) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), 0, dp(20), dp(16));
+        form.setBackgroundColor(CARD);
+        scroll.addView(form);
+        EditText name = profileField(form, "Name", user.optString("name"),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PERSON_NAME);
+        EditText email = profileField(form, "Email", user.optString("email"), InputType.TYPE_NULL);
+        email.setEnabled(false);
+        email.setTextColor(MUTED);
+        EditText phone = profileField(form, "Phone", user.optString("phone"), InputType.TYPE_CLASS_PHONE);
+        EditText birthday = profileField(form, "Birthday", user.optString("birthday"), InputType.TYPE_NULL);
+        birthday.setFocusable(false);
+        birthday.setOnClickListener(view -> {
+            Calendar date = Calendar.getInstance();
+            String value = birthday.getText().toString();
+            if (value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) {
+                date.set(Integer.parseInt(value.substring(0, 4)), Integer.parseInt(value.substring(5, 7)) - 1,
+                        Integer.parseInt(value.substring(8)));
+            }
+            android.app.DatePickerDialog picker = new android.app.DatePickerDialog(this,
+                    (v, year, month, day) -> birthday.setText(String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, day)),
+                    date.get(Calendar.YEAR), date.get(Calendar.MONTH), date.get(Calendar.DAY_OF_MONTH));
+            picker.getDatePicker().setMaxDate(System.currentTimeMillis());
+            picker.setButton(AlertDialog.BUTTON_NEUTRAL, tr("Clear"), (d, w) -> birthday.setText(""));
+            picker.show();
+        });
+
+        Map<String, String> sexes = new LinkedHashMap<>();
+        sexes.put("", tr("Not specified"));
+        sexes.put("male", tr("Male"));
+        sexes.put("female", tr("Female"));
+        EditText sex = profileChoice(form, "Sex", user.optString("sex"), sexes);
+        Map<String, String> languageNames = new LinkedHashMap<>();
+        languageNames.put("", tr("Not specified"));
+        for (MusicLanguage language : languages) {
+            if (!language.lang.isEmpty()) languageNames.put(language.lang, language.label());
+        }
+        EditText language = profileChoice(form, "Language", user.optString("lang"), languageNames);
+        TextView avatarLabel = bodyText(tr("Avatar"), 13, MUTED);
+        avatarLabel.setPadding(0, dp(12), 0, dp(4));
+        form.addView(avatarLabel);
+        LinearLayout avatarRow = new LinearLayout(this);
+        avatarRow.setGravity(Gravity.CENTER_VERTICAL);
+        form.addView(avatarRow);
+        ImageView preview = new ImageView(this);
+        preview.setContentDescription(tr("Avatar"));
+        preview.setBackgroundColor(BG);
+        preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        preview.setImageResource(R.drawable.profile);
+        avatarRow.addView(preview, new LinearLayout.LayoutParams(dp(96), dp(96)));
+        imageLoader.load(profileAvatarUrl(user), preview);
+        LinearLayout photoActions = new LinearLayout(this);
+        photoActions.setOrientation(LinearLayout.VERTICAL);
+        photoActions.setPadding(dp(10), 0, 0, 0);
+        avatarRow.addView(photoActions, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout capture = iconActionButton("Take photo", R.drawable.photo_camera);
+        LinearLayout pick = iconActionButton("Upload image", R.drawable.image_upload);
+        photoActions.addView(capture, new LinearLayout.LayoutParams(-1, dp(46)));
+        LinearLayout.LayoutParams pickParams = new LinearLayout.LayoutParams(-1, dp(46));
+        pickParams.topMargin = dp(6);
+        photoActions.addView(pick, pickParams);
+        EditText address = profileField(form, "Address", user.optString("address"),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        address.setSingleLine(false);
+        address.setMinLines(2);
+        address.setGravity(Gravity.TOP | Gravity.START);
+        address.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        LinearLayout locate = iconActionButton("Current location", R.drawable.current_location);
+        LinearLayout.LayoutParams locateParams = new LinearLayout.LayoutParams(-1, dp(46));
+        locateParams.topMargin = dp(6);
+        form.addView(locate, locateParams);
+        AlertDialog editor = new AlertDialog.Builder(this).setTitle(tr("Edit Profile")).setView(scroll)
+                .setNegativeButton(android.R.string.cancel, (d, w) -> showProfileDialog())
+                .setPositiveButton(tr("Save"), null).setOnCancelListener(d -> showProfileDialog()).show();
+        ProfileMedia media = new ProfileMedia(editor, preview, address);
+        profileMedia = media;
+        capture.setOnClickListener(view -> media.choosePhoto(true));
+        pick.setOnClickListener(view -> media.choosePhoto(false));
+        locate.setOnClickListener(view -> media.requestLocation());
+        editor.setOnDismissListener(dialog -> media.close());
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String displayName = name.getText().toString().trim();
+            if (displayName.isEmpty()) {
+                name.requestFocus();
+                name.setError(tr("Enter your name."));
+                return;
+            }
+            Map<String, String> fields = new LinkedHashMap<>();
+            fields.put("name", displayName);
+            fields.put("phone", phone.getText().toString().trim());
+            fields.put("birthday", birthday.getText().toString());
+            fields.put("sex", (String) sex.getTag());
+            fields.put("lang", (String) language.getTag());
+            if (media.photo != null) fields.put("avatar_jpeg", media.photo.jpeg);
+            fields.put("address", address.getText().toString().trim());
+            fields.entrySet().removeIf(entry -> entry.getValue().equals(user.optString(entry.getKey())));
+            if (fields.isEmpty()) {
+                editor.dismiss();
+                showProfileDialog();
+                return;
+            }
+            view.setEnabled(false);
+            capture.setEnabled(false);
+            pick.setEnabled(false);
+            locate.setEnabled(false);
+            editor.setCancelable(false);
+            editor.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setText(tr("Saving..."));
+            repository.requestProfile(fields, (result, expired, error) -> runOnUiThread(() -> {
+                if (!editor.isShowing() || isFinishing() || isDestroyed()) return;
+                if (expired) {
+                    editor.dismiss();
+                    clearAccount();
+                    showProfileDialog(false, this::loadProfileEditor);
+                    return;
+                }
+                JSONObject saved = result == null ? null : result.optJSONObject("user");
+                if (saved == null) {
+                    editor.setCancelable(true);
+                    capture.setEnabled(true);
+                    pick.setEnabled(true);
+                    locate.setEnabled(true);
+                    editor.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                    editor.getButton(AlertDialog.BUTTON_POSITIVE).setText(tr("Save"));
+                    view.setEnabled(true);
+                    Toast.makeText(this, error.isEmpty() ? tr("Request failed. Please try again.") : error, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                accountName = saved.optString("name", displayName);
+                accountEmail = saved.optString("email", accountEmail);
+                accountAvatar = profileAvatarUrl(saved);
+                if (media.photo != null && !accountAvatar.isEmpty()) {
+                    imageLoader.rememberAvatar(accountAvatar, media.photo.preview);
+                }
+                appPrefs.edit().putString("account_name", accountName).putString("account_email", accountEmail)
+                        .putString("account_avatar", accountAvatar).apply();
+                editor.dismiss();
+                Toast.makeText(this, tr("Profile updated."), Toast.LENGTH_SHORT).show();
+                showProfileDialog();
+            }));
+        });
+    }
+
+    private final class ProfileMedia {
+        final AlertDialog editor;
+        final ImageView preview;
+        final EditText address;
+        AvatarPhoto photo;
+        File cameraFile;
+        Uri cameraUri;
+        CancellationSignal locationRequest;
+        AlertDialog pending;
+
+        ProfileMedia(AlertDialog editor, ImageView preview, EditText address) {
+            this.editor = editor;
+            this.preview = preview;
+            this.address = address;
+        }
+
+        void close() {
+            if (profileMedia == this) profileMedia = null;
+            if (locationRequest != null) locationRequest.cancel();
+            if (pending != null) pending.dismiss();
+            if (cameraFile != null) cameraFile.delete();
+        }
+
+        void choosePhoto(boolean capture) {
+            try {
+                if (capture) {
+                    File folder = new File(getCacheDir(), "profile-camera");
+                    if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException();
+                    cameraFile = File.createTempFile("avatar-", ".jpg", folder);
+                    cameraUri = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".avatar", cameraFile);
+                    Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                    camera.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
+                    camera.setClipData(ClipData.newRawUri("avatar", cameraUri));
+                    camera.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    startActivityForResult(camera, AVATAR_CAMERA);
+                } else {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                            .addCategory(Intent.CATEGORY_OPENABLE);
+                    startActivityForResult(pick, AVATAR_PICKER);
+                }
+            } catch (Exception e) {
+                if (cameraFile != null) cameraFile.delete();
+                Toast.makeText(MainActivity.this, tr("Could not open camera or image picker."), Toast.LENGTH_LONG).show();
+            }
+        }
+
+        void receivePhoto(int request, int result, Intent data) {
+            Uri uri = request == AVATAR_CAMERA ? cameraUri : data == null ? null : data.getData();
+            File temp = cameraFile;
+            cameraFile = null;
+            cameraUri = null;
+            if (result != RESULT_OK || uri == null || !"content".equals(uri.getScheme())) {
+                if (temp != null) temp.delete();
+                return;
+            }
+            pending = new AlertDialog.Builder(MainActivity.this).setMessage(tr("Preparing image...")).setCancelable(false).show();
+            new Thread(() -> {
+                try {
+                    AvatarPhoto processed = new AvatarPhoto(getContentResolver(), uri);
+                    runOnUiThread(() -> {
+                        if (!editor.isShowing() || profileMedia != this) return;
+                        pending.dismiss();
+                        photo = processed;
+                        preview.setTag(null);
+                        preview.setImageBitmap(photo.preview);
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (profileMedia != this) return;
+                        pending.dismiss();
+                        Toast.makeText(MainActivity.this, tr("Could not read this image."), Toast.LENGTH_LONG).show();
+                    });
+                } finally {
+                    if (temp != null) temp.delete();
+                }
+            }).start();
+        }
+
+        void requestLocation() {
+            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION}, PROFILE_LOCATION);
+                return;
+            }
+            LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+            CancellationSignal request = new CancellationSignal();
+            locationRequest = request;
+            pending = new AlertDialog.Builder(MainActivity.this).setMessage(tr("Finding your address..."))
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> request.cancel())
+                    .setOnCancelListener(d -> request.cancel()).show();
+            address.postDelayed(() -> finishLocation(request, null), 20000);
+            try {
+                boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                String provider = manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                        ? LocationManager.NETWORK_PROVIDER : precise ? LocationManager.GPS_PROVIDER : null;
+                if (provider == null || !manager.isProviderEnabled(provider)) {
+                    finishLocation(request, null);
+                    return;
+                }
+                LocationManagerCompat.getCurrentLocation(manager, provider, request, MainActivity.this::runOnUiThread, location -> {
+                    if (request.isCanceled()) return;
+                    if (location == null) {
+                        finishLocation(request, null);
+                        return;
+                    }
+                    new Thread(() -> {
+                        double lat = location.getLatitude(), lng = location.getLongitude();
+                        String line = null;
+                        try {
+                            if (Geocoder.isPresent()) {
+                                List<Address> matches = new Geocoder(MainActivity.this, Locale.getDefault()).getFromLocation(lat, lng, 1);
+                                if (matches != null && !matches.isEmpty()) line = matches.get(0).getAddressLine(0);
+                            }
+                        } catch (Exception ignored) {
+                            // The device may not have a working reverse geocoder.
+                        }
+                        String result = line;
+                        runOnUiThread(() -> finishLocation(request, result));
+                    }).start();
+                });
+            } catch (RuntimeException e) {
+                finishLocation(request, null);
+            }
+        }
+
+        void finishLocation(CancellationSignal request, String line) {
+            if (request.isCanceled() || request != locationRequest || profileMedia != this) return;
+            request.cancel();
+            pending.dismiss();
+            if (line == null || line.trim().isEmpty()) {
+                Toast.makeText(MainActivity.this, tr("Location unavailable. Enter your address manually."), Toast.LENGTH_LONG).show();
+            } else {
+                address.setText(line);
+                address.setSelection(address.length());
+            }
+        }
+    }
+
+    private EditText profileChoice(LinearLayout form, String label, String value, Map<String, String> options) {
+        if (!options.containsKey(value)) options.put(value, value);
+        EditText field = profileField(form, label, options.get(value), InputType.TYPE_NULL);
+        field.setTag(value);
+        field.setFocusable(false);
+        field.setCompoundDrawablesWithIntrinsicBounds(0, 0, android.R.drawable.arrow_down_float, 0);
+        List<String> codes = new ArrayList<>(options.keySet());
+        field.setOnClickListener(view -> new AlertDialog.Builder(this).setTitle(tr(label))
+                .setSingleChoiceItems(options.values().toArray(new String[0]), codes.indexOf(field.getTag()), (dialog, index) -> {
+                    field.setTag(codes.get(index));
+                    field.setText(options.get(codes.get(index)));
+                    dialog.dismiss();
+                }).setNegativeButton(android.R.string.cancel, null).show());
+        return field;
     }
 
     private EditText profileInput(String hint, int inputType) {
@@ -1319,7 +1796,7 @@ public class MainActivity extends Activity {
                     .apply();
             dialog.dismiss();
             homeRefreshFailed = false;
-            monthlyRankRefreshFailed = false;
+            deviceRefreshFailed = false;
             randomRefreshFailed = false;
             uiLabels.activateLanguage(currentLang);
             recreate();
@@ -1403,6 +1880,7 @@ public class MainActivity extends Activity {
             return;
         }
         homeLoading = true;
+        homeHasMore = true;
         showingDetail = false;
         showingHomeTabs = true;
         detailBackToPlaylist = false;
@@ -1441,7 +1919,15 @@ public class MainActivity extends Activity {
             }
             homeSongs.clear();
             homeSongs.addAll(songs);
+            homeHasMore = songs.size() == MUSIC_PAGE_SIZE;
+            homeNextOffset = MUSIC_PAGE_SIZE;
+            deviceSongs.clear();
+            deviceHasMore = true;
+            deviceNextOffset = 0;
             randomSongs.clear();
+            randomHasMore = true;
+            randomNextOffset = MUSIC_PAGE_SIZE;
+            randomListSeed = "";
             if ("new".equals(currentHomeTab)) {
                 renderHomeTabs("new");
             }
@@ -1453,9 +1939,11 @@ public class MainActivity extends Activity {
             return;
         }
         randomLoading = true;
+        randomHasMore = true;
+        randomListSeed = Long.toString(System.currentTimeMillis());
         progressBar.setVisibility(View.VISIBLE);
         showListLoading("Loading random songs...");
-        repository.loadRandom(currentLang, new MusicRepository.Callback() {
+        repository.loadRandom(currentLang, randomListSeed, 0, new MusicRepository.Callback() {
             @Override
             public void onSongs(List<Song> songs) {
                 runOnUiThread(() -> {
@@ -1463,6 +1951,8 @@ public class MainActivity extends Activity {
                     randomRefreshFailed = false;
                     randomSongs.clear();
                     randomSongs.addAll(songs);
+                    randomHasMore = songs.size() == MUSIC_PAGE_SIZE;
+                    randomNextOffset = MUSIC_PAGE_SIZE;
                     if ("random".equals(currentHomeTab)) {
                         renderHomeTabs("random");
                     }
@@ -1476,61 +1966,239 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void loadMonthlyRank(boolean showWhenLoaded) {
-        loadMonthlyRank(showWhenLoaded, false);
+    private void openDeviceAudioPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("audio/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, ADD_DEVICE_AUDIO_REQUEST);
     }
 
-    private void loadMonthlyRank(boolean showWhenLoaded, boolean forceRefresh) {
-        if (monthlyRankLoading) {
+    private void addSelectedDeviceAudio(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        ClipData clipData = data.getClipData();
+        if (clipData != null) {
+            for (int i = 0; i < clipData.getItemCount(); i++) {
+                Uri uri = clipData.getItemAt(i).getUri();
+                if (uri != null && !uris.contains(uri)) {
+                    uris.add(uri);
+                }
+            }
+        }
+        if (uris.isEmpty()) {
             return;
         }
-        monthlyRankLoading = true;
-        if (showWhenLoaded) {
-            progressBar.setVisibility(View.VISIBLE);
-            showListLoading("Loading monthly chart...");
+        for (Uri uri : uris) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
         }
-        repository.loadMonthlyRank(currentLang, forceRefresh, new MusicRepository.Callback() {
-            @Override
-            public void onSongs(List<Song> songs) {
-                applyMonthlyRankSongs(songs, false, true);
+        String unknownSongLabel = tr("Unknown song");
+        String unknownArtistLabel = tr("Unknown artist");
+        new Thread(() -> {
+            List<Song> selectedSongs = new ArrayList<>();
+            for (Uri uri : uris) {
+                String title = "";
+                String artist = "";
+                String album = "";
+                try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int titleColumn = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE);
+                        int displayNameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int artistColumn = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST);
+                        int albumColumn = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM);
+                        if (titleColumn >= 0) {
+                            title = cursor.getString(titleColumn);
+                        }
+                        if ((title == null || title.trim().isEmpty()) && displayNameColumn >= 0) {
+                            title = cursor.getString(displayNameColumn);
+                        }
+                        if (artistColumn >= 0) {
+                            artist = cursor.getString(artistColumn);
+                        }
+                        if (albumColumn >= 0) {
+                            album = cursor.getString(albumColumn);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                selectedSongs.add(new Song(
+                        "device-uri:" + uri,
+                        title == null || title.trim().isEmpty() ? unknownSongLabel : title,
+                        artist == null || artist.trim().isEmpty() ? unknownArtistLabel : artist,
+                        album == null ? "" : album,
+                        "",
+                        uri.toString()));
             }
-
-            @Override
-            public void onCachedSongs(List<Song> songs, boolean refreshing) {
-                applyMonthlyRankSongs(songs, refreshing, !refreshing);
-            }
-
-            @Override
-            public void onCacheRefreshFailed(String message) {
-                showHomeTabRefreshFailure("rank", message);
-            }
-
-            @Override
-            public void onError(String message) {
-                showHomeTabRefreshFailure("rank", message);
-            }
-        });
+            runOnUiThread(() -> {
+                appendUniqueSongs(addedDeviceSongs, selectedSongs);
+                persistAddedDeviceSongs();
+                rebuildDeviceSongs();
+                currentHomeTab = "device";
+                renderHomeTabs("device");
+            });
+        }).start();
     }
 
-    private void applyMonthlyRankSongs(List<Song> songs, boolean refreshing, boolean clearRefreshFailure) {
-        runOnUiThread(() -> {
-            monthlyRankLoading = refreshing;
-            if (clearRefreshFailure) {
-                monthlyRankRefreshFailed = false;
+    private void restoreAddedDeviceSongs() {
+        try {
+            JSONArray savedSongs = new JSONArray(appPrefs.getString(PREF_ADDED_DEVICE_SONGS, "[]"));
+            for (int i = 0; i < savedSongs.length(); i++) {
+                if (savedSongs.optJSONObject(i) != null) {
+                    addedDeviceSongs.add(new Song(savedSongs.optJSONObject(i)));
+                }
             }
-            monthlyRankSongs.clear();
-            monthlyRankSongs.addAll(songs);
-            if ("rank".equals(currentHomeTab)) {
-                renderHomeTabs("rank");
+        } catch (Exception ignored) {
+            addedDeviceSongs.clear();
+        }
+        rebuildDeviceSongs();
+    }
+
+    private void persistAddedDeviceSongs() {
+        JSONArray songs = new JSONArray();
+        for (Song song : addedDeviceSongs) {
+            songs.put(song.toJson());
+        }
+        appPrefs.edit().putString(PREF_ADDED_DEVICE_SONGS, songs.toString()).apply();
+    }
+
+    private void rebuildDeviceSongs() {
+        deviceSongs.clear();
+        appendUniqueSongs(deviceSongs, addedDeviceSongs);
+        appendUniqueSongs(deviceSongs, scannedDeviceSongs);
+    }
+
+    private void loadDeviceSongs(boolean reset) {
+        if (isTelevision()) {
+            return;
+        }
+        currentHomeTab = "device";
+        if (!hasAudioPermission()) {
+            requestPermissions(new String[]{audioPermission()}, AUDIO_PERMISSION_REQUEST);
+            return;
+        }
+        deviceScanStarted = true;
+        if (deviceLoading) {
+            return;
+        }
+        if (reset) {
+            scannedDeviceSongs.clear();
+            rebuildDeviceSongs();
+            deviceNextOffset = 0;
+            deviceHasMore = true;
+            deviceRefreshFailed = false;
+        }
+        if (!deviceHasMore) {
+            renderHomeTabs("device");
+            return;
+        }
+        int offset = deviceNextOffset;
+        String unknownSongLabel = tr("Unknown song");
+        String unknownArtistLabel = tr("Unknown artist");
+        String loadErrorLabel = tr("Can not load device music");
+        deviceLoading = true;
+        progressBar.setVisibility(View.VISIBLE);
+        if (deviceSongs.isEmpty()) {
+            showListLoading("Loading device music...");
+        } else {
+            renderHomeTabs("device", false);
+        }
+        new Thread(() -> {
+            List<Song> songs = new ArrayList<>();
+            boolean hasMore = false;
+            try (Cursor cursor = getContentResolver().query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    new String[]{
+                            MediaStore.Audio.Media._ID,
+                            MediaStore.Audio.Media.TITLE,
+                            MediaStore.Audio.Media.DISPLAY_NAME,
+                            MediaStore.Audio.Media.ARTIST,
+                            MediaStore.Audio.Media.ALBUM,
+                            MediaStore.Audio.Media.ALBUM_ID
+                    },
+                    MediaStore.Audio.Media.IS_MUSIC + " != 0 AND " + MediaStore.Audio.Media.DURATION + " > 0",
+                    null,
+                    MediaStore.Audio.Media.DATE_ADDED + " DESC, " + MediaStore.Audio.Media._ID + " DESC")) {
+                if (cursor != null) {
+                    for (int skipped = 0; skipped < offset && cursor.moveToNext(); skipped++) {
+                        // Move to the requested page without materializing earlier rows.
+                    }
+                    int idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID);
+                    int titleColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE);
+                    int displayNameColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME);
+                    int artistColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST);
+                    int albumColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM);
+                    int albumIdColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID);
+                    while (cursor.moveToNext()) {
+                        if (songs.size() == MUSIC_PAGE_SIZE) {
+                            hasMore = true;
+                            break;
+                        }
+                        long id = cursor.getLong(idColumn);
+                        long albumId = cursor.getLong(albumIdColumn);
+                        String title = cursor.getString(titleColumn);
+                        if (title == null || title.trim().isEmpty()) {
+                            title = cursor.getString(displayNameColumn);
+                        }
+                        String artist = cursor.getString(artistColumn);
+                        String album = cursor.getString(albumColumn);
+                        Uri contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
+                        String artwork = albumId > 0
+                                ? ContentUris.withAppendedId(Uri.parse("content://media/external/audio/albumart"), albumId).toString()
+                                : "";
+                        songs.add(new Song(
+                                "device:" + id,
+                                title == null ? unknownSongLabel : title,
+                                artist == null || artist.trim().isEmpty() ? unknownArtistLabel : artist,
+                                album == null ? "" : album,
+                                artwork,
+                                contentUri.toString()));
+                    }
+                }
+                boolean pageHasMore = hasMore;
+                runOnUiThread(() -> {
+                    deviceLoading = false;
+                    deviceRefreshFailed = false;
+                    appendUniqueSongs(scannedDeviceSongs, songs);
+                    rebuildDeviceSongs();
+                    deviceNextOffset = offset + songs.size();
+                    deviceHasMore = pageHasMore;
+                    if ("device".equals(currentHomeTab)) {
+                        renderHomeTabs("device", false);
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> showHomeTabRefreshFailure(
+                        "device",
+                        error.getMessage() == null ? loadErrorLabel : error.getMessage()));
             }
-        });
+        }).start();
+    }
+
+    private boolean hasAudioPermission() {
+        return checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private String audioPermission() {
+        return Build.VERSION.SDK_INT >= 33
+                ? Manifest.permission.READ_MEDIA_AUDIO
+                : Manifest.permission.READ_EXTERNAL_STORAGE;
+    }
+
+    private boolean isTelevision() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
     }
 
     private void showHomeTabRefreshFailure(String tab, String message) {
         runOnUiThread(() -> {
-            if ("rank".equals(tab)) {
-                monthlyRankLoading = false;
-                monthlyRankRefreshFailed = true;
+            if ("device".equals(tab)) {
+                deviceLoading = false;
+                deviceRefreshFailed = true;
             } else if ("random".equals(tab)) {
                 randomLoading = false;
                 randomRefreshFailed = true;
@@ -1543,6 +2211,93 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show();
             }
         });
+    }
+
+    private void loadNextHomeTabPage() {
+        if (!showingHomeTabs || showingDetail) {
+            return;
+        }
+        String tab = currentHomeTab;
+        if ("device".equals(tab)) {
+            if (!deviceScanStarted || deviceLoading || !deviceHasMore || deviceSongs.isEmpty()) {
+                return;
+            }
+            loadDeviceSongs(false);
+        } else if ("random".equals(tab)) {
+            if (randomLoading || !randomHasMore || randomSongs.isEmpty()) {
+                return;
+            }
+            randomLoading = true;
+            progressBar.setVisibility(View.VISIBLE);
+            renderHomeTabs(tab, false);
+            repository.loadRandom(currentLang, randomListSeed, randomNextOffset, paginationCallback(tab));
+        } else {
+            if (homeLoading || !homeHasMore || homeSongs.isEmpty()) {
+                return;
+            }
+            homeLoading = true;
+            progressBar.setVisibility(View.VISIBLE);
+            renderHomeTabs(tab, false);
+            repository.loadHome(currentLang, homeNextOffset, false, paginationCallback(tab));
+        }
+    }
+
+    private MusicRepository.Callback paginationCallback(String tab) {
+        return new MusicRepository.Callback() {
+            @Override
+            public void onSongs(List<Song> songs) {
+                runOnUiThread(() -> {
+                    List<Song> target;
+                    if ("random".equals(tab)) {
+                        randomLoading = false;
+                        randomHasMore = songs.size() == MUSIC_PAGE_SIZE;
+                        randomNextOffset += MUSIC_PAGE_SIZE;
+                        target = randomSongs;
+                    } else {
+                        homeLoading = false;
+                        homeHasMore = songs.size() == MUSIC_PAGE_SIZE;
+                        homeNextOffset += MUSIC_PAGE_SIZE;
+                        target = homeSongs;
+                    }
+                    appendUniqueSongs(target, songs);
+                    if (tab.equals(currentHomeTab) && showingHomeTabs) {
+                        renderHomeTabs(tab, false);
+                    }
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                runOnUiThread(() -> {
+                    if ("random".equals(tab)) {
+                        randomLoading = false;
+                    } else {
+                        homeLoading = false;
+                    }
+                    progressBar.setVisibility(View.GONE);
+                    if (tab.equals(currentHomeTab) && showingHomeTabs) {
+                        renderHomeTabs(tab, false);
+                        Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        };
+    }
+
+    private void appendUniqueSongs(List<Song> target, List<Song> songs) {
+        for (Song song : songs) {
+            boolean exists = false;
+            for (Song current : target) {
+                if (current.id.equals(song.id)
+                        || (current.isLocal() && song.isLocal() && current.mp3.equals(song.mp3))) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                target.add(song);
+            }
+        }
     }
 
     void loadHomeFromMenu() {
@@ -1576,17 +2331,80 @@ public class MainActivity extends Activity {
         detailSongId = "";
         progressBar.setVisibility(View.VISIBLE);
         showListLoading("Loading " + heading.toLowerCase(Locale.getDefault()) + "...");
-        repository.loadMenuItems(action, currentLang, forceRefresh, new MusicRepository.MenuItemCallback() {
-            @Override
-            public void onItems(List<MenuListItem> items) {
-                runOnUiThread(() -> renderMenuItems(heading, action, items, fallbackIconRes));
-            }
+        new MenuPager(heading, action, fallbackIconRes, forceRefresh).load();
+    }
 
-            @Override
-            public void onError(String message) {
-                runOnUiThread(() -> showError(message));
+    private final class MenuPager implements MusicRepository.MenuItemCallback {
+        final String heading, action, lang = currentLang;
+        final int icon;
+        final boolean refresh;
+        final long seed = System.currentTimeMillis();
+        final java.util.Set<String> seen = new java.util.HashSet<>();
+        View anchor = songList.getChildAt(0);
+        View footer;
+        int offset;
+        boolean loading;
+
+        MenuPager(String heading, String action, int icon, boolean refresh) {
+            this.heading = heading;
+            this.action = action;
+            this.icon = icon;
+            this.refresh = refresh;
+        }
+
+        void load() {
+            if (loading || anchor.getParent() != songList) return;
+            loading = true;
+            if (footer != null) songList.removeView(footer);
+            if (offset > 0) {
+                footer = loadingRow("Loading more...");
+                songList.addView(footer);
             }
-        });
+            repository.loadMenuItems(action, lang, refresh, offset, seed, this);
+        }
+
+        @Override
+        public void onItems(List<MenuListItem> items, boolean hasMore) {
+            runOnUiThread(() -> {
+                if (anchor.getParent() != songList || isDestroyed()) return;
+                loading = false;
+                if (footer != null) songList.removeView(footer);
+                footer = null;
+                int received = items.size();
+                if ("artists".equals(action) || "genres".equals(action)) {
+                    items.removeIf(item -> !seen.add(item.id));
+                }
+                if (offset == 0) {
+                    renderMenuItems(heading, action, items, icon);
+                    anchor = songList.getChildAt(0);
+                } else {
+                    List<View> rows = new ArrayList<>();
+                    for (MenuListItem item : items) rows.add(menuListItemRow(item, icon));
+                    addResponsiveItems(rows);
+                }
+                offset += received;
+                anchor.setTag(hasMore && !items.isEmpty() ? this : null);
+            });
+        }
+
+        @Override
+        public void onError(String message) {
+            runOnUiThread(() -> {
+                if (anchor.getParent() != songList || isDestroyed()) return;
+                loading = false;
+                showError(message);
+                anchor.setTag(null);
+                if (footer != null) songList.removeView(footer);
+                if (offset == 0) {
+                    songList.removeAllViews();
+                    anchor = menuListTitleRow(heading, action, icon);
+                    songList.addView(anchor);
+                }
+                footer = profileActionButton("Retry", CARD, ACCENT);
+                footer.setOnClickListener(view -> load());
+                songList.addView(footer, new LinearLayout.LayoutParams(-1, dp(48)));
+            });
+        }
     }
 
     private void loadSearch(String query) {
@@ -1778,6 +2596,11 @@ public class MainActivity extends Activity {
     }
 
     private void renderHomeTabs(String activeTab) {
+        renderHomeTabs(activeTab, true);
+    }
+
+    private void renderHomeTabs(String activeTab, boolean resetScroll) {
+        int previousScrollY = mainScrollView == null ? 0 : mainScrollView.getScrollY();
         progressBar.setVisibility(View.GONE);
         showingDetail = false;
         showingHomeTabs = true;
@@ -1787,19 +2610,24 @@ public class MainActivity extends Activity {
         detailWaveView = null;
         detailSongId = "";
         currentHomeTab = activeTab == null || activeTab.isEmpty() ? "new" : activeTab;
-        lastHeading = "rank".equals(currentHomeTab)
-                ? "Monthly chart"
+        lastHeading = "device".equals(currentHomeTab)
+                ? "On device"
                 : ("random".equals(currentHomeTab) ? "Random" : "New songs");
-        List<Song> songs = "rank".equals(currentHomeTab)
-                ? monthlyRankSongs
+        List<Song> songs = "device".equals(currentHomeTab)
+                ? deviceSongs
                 : ("random".equals(currentHomeTab) ? randomSongs : homeSongs);
         currentSongs.clear();
         currentSongs.addAll(songs);
         songList.removeAllViews();
         songLoadingViews.clear();
-        scrollToTop();
+        if (resetScroll) {
+            scrollToTop();
+        }
 
         songList.addView(homeTabs());
+        if ("device".equals(currentHomeTab)) {
+            songList.addView(deviceActionButtons());
+        }
         if (homeTabRefreshFailed(currentHomeTab)) {
             songList.addView(homeTabRefreshRow(currentHomeTab, !songs.isEmpty()));
         }
@@ -1816,6 +2644,15 @@ public class MainActivity extends Activity {
             rows.add(songRow(songs.get(i), i));
         }
         addResponsiveItems(rows);
+        boolean loadingMore = "device".equals(currentHomeTab)
+                ? deviceLoading
+                : ("random".equals(currentHomeTab) ? randomLoading : homeLoading);
+        if (loadingMore) {
+            songList.addView(loadingRow("Loading more songs..."));
+        }
+        if (!resetScroll && mainScrollView != null) {
+            mainScrollView.post(() -> mainScrollView.scrollTo(0, previousScrollY));
+        }
     }
 
     private LinearLayout homeTabs() {
@@ -1823,13 +2660,48 @@ public class MainActivity extends Activity {
         tabs.setGravity(Gravity.CENTER_VERTICAL);
         tabs.setPadding(0, 0, 0, dp(12));
         tabs.addView(homeTabButton("New songs", "new"), new LinearLayout.LayoutParams(0, dp(46), 1));
-        LinearLayout.LayoutParams rankParams = new LinearLayout.LayoutParams(0, dp(46), 1);
-        rankParams.setMargins(dp(8), 0, 0, 0);
-        tabs.addView(homeTabButton("Monthly chart", "rank"), rankParams);
         LinearLayout.LayoutParams randomParams = new LinearLayout.LayoutParams(0, dp(46), 1);
         randomParams.setMargins(dp(8), 0, 0, 0);
         tabs.addView(homeTabButton("Random", "random"), randomParams);
+        if (!isTelevision()) {
+            LinearLayout.LayoutParams deviceParams = new LinearLayout.LayoutParams(0, dp(46), 1);
+            deviceParams.setMargins(dp(8), 0, 0, 0);
+            tabs.addView(homeTabButton("On device", "device"), deviceParams);
+        }
         return tabs;
+    }
+
+    private LinearLayout deviceActionButtons() {
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setPadding(0, 0, 0, dp(12));
+
+        TextView addSongs = actionButton("Add songs");
+        addSongs.setPadding(dp(16), 0, dp(16), 0);
+        Drawable addSongsIcon = getDrawable(R.drawable.add_song);
+        if (addSongsIcon != null) {
+            addSongsIcon.setBounds(0, 0, dp(20), dp(20));
+            addSongs.setCompoundDrawables(addSongsIcon, null, null, null);
+            addSongs.setCompoundDrawablePadding(dp(8));
+        }
+        addSongs.setOnClickListener(view -> openDeviceAudioPicker());
+        actions.addView(addSongs, new LinearLayout.LayoutParams(0, dp(44), 1));
+
+        TextView scanDevice = actionButton("Scan device");
+        scanDevice.setPadding(dp(16), 0, dp(16), 0);
+        Drawable scanDeviceIcon = getDrawable(R.drawable.scanner);
+        if (scanDeviceIcon != null) {
+            scanDeviceIcon.setBounds(0, 0, dp(20), dp(20));
+            scanDevice.setCompoundDrawables(scanDeviceIcon, null, null, null);
+            scanDevice.setCompoundDrawablePadding(dp(8));
+        }
+        scanDevice.setEnabled(!deviceLoading);
+        scanDevice.setAlpha(deviceLoading ? 0.55f : 1f);
+        scanDevice.setOnClickListener(view -> loadDeviceSongs(true));
+        LinearLayout.LayoutParams scanParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        scanParams.setMargins(dp(8), 0, 0, 0);
+        actions.addView(scanDevice, scanParams);
+        return actions;
     }
 
     private TextView homeTabButton(String text, String tab) {
@@ -1839,12 +2711,11 @@ public class MainActivity extends Activity {
         button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setBackground(roundedTopDrawable(active ? ACCENT : Color.rgb(255, 240, 230)));
         button.setOnClickListener(view -> {
-            if ("rank".equals(tab) && monthlyRankSongs.isEmpty()) {
-                currentHomeTab = "rank";
-                loadMonthlyRank(true);
+            if ("device".equals(tab)) {
+                renderHomeTabs("device");
                 return;
             }
-            if ("random".equals(tab)) {
+            if ("random".equals(tab) && randomSongs.isEmpty()) {
                 currentHomeTab = "random";
                 loadRandomSongs();
                 return;
@@ -1855,8 +2726,8 @@ public class MainActivity extends Activity {
     }
 
     private boolean homeTabRefreshFailed(String tab) {
-        if ("rank".equals(tab)) {
-            return monthlyRankRefreshFailed;
+        if ("device".equals(tab)) {
+            return deviceRefreshFailed;
         }
         if ("random".equals(tab)) {
             return randomRefreshFailed;
@@ -1873,16 +2744,15 @@ public class MainActivity extends Activity {
         rowParams.setMargins(0, 0, 0, dp(12));
         row.setLayoutParams(rowParams);
 
-        TextView message = bodyText(
-                tr(hasCachedSongs ? "Update timed out. Showing saved songs." : "Loading timed out. Please try again."),
-                14,
-                MUTED
-        );
+        String warning = "device".equals(tab)
+                ? "Can not load device music"
+                : (hasCachedSongs ? "Update timed out. Showing saved songs." : "Loading timed out. Please try again.");
+        TextView message = bodyText(tr(warning), 14, MUTED);
         message.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(message, new LinearLayout.LayoutParams(0, -2, 1));
 
-        boolean loading = "rank".equals(tab)
-                ? monthlyRankLoading
+        boolean loading = "device".equals(tab)
+                ? deviceLoading
                 : ("random".equals(tab) ? randomLoading : homeLoading);
         TextView refresh = actionButton("Refresh");
         Drawable refreshIcon = getDrawable(R.drawable.refresh);
@@ -1896,9 +2766,10 @@ public class MainActivity extends Activity {
         refresh.setEnabled(!loading);
         refresh.setAlpha(loading ? 0.55f : 1f);
         refresh.setOnClickListener(view -> {
-            if ("rank".equals(tab)) {
-                loadMonthlyRank(true, true);
+            if ("device".equals(tab)) {
+                loadDeviceSongs(true);
             } else if ("random".equals(tab)) {
+                randomSongs.clear();
                 loadRandomSongs();
             } else {
                 loadHome(true);
@@ -2051,7 +2922,7 @@ public class MainActivity extends Activity {
         if ("artist".equals(item.type)) {
             row.setOnClickListener(view -> loadArtistDetail(item.id));
         } else if ("genre".equals(item.type)) {
-            row.setOnClickListener(view -> loadSongsByFilter("Genre: " + item.title, "genre_songs", item.id));
+            row.setOnClickListener(view -> loadGenreDetail(item));
         } else if ("memory".equals(item.type)) {
             row.setOnClickListener(view -> loadSongsByFilter(item.title, "year_songs", item.id));
         } else if ("tourism".equals(item.type)) {
@@ -2075,6 +2946,330 @@ public class MainActivity extends Activity {
         }
     }
 
+    private PlaylistManager selectedPlaylist() {
+        if (cloudPlaylist != null) return cloudPlaylist.tracks;
+        return categories.getOrDefault(localCategory, localPlaylist);
+    }
+
+    private View playlistSelector(int icon, String title, String value, boolean active, View.OnClickListener click) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackgroundColor(active ? DARK : CARD);
+        row.setPadding(dp(12), dp(8), dp(12), dp(8));
+        row.setMinimumHeight(dp(50));
+        ImageView image = new ImageView(this);
+        image.setImageResource(icon);
+        image.setColorFilter(ACCENT);
+        row.addView(image, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.setPadding(dp(8), 0, dp(4), 0);
+        labels.addView(bodyText(title, value.isEmpty() ? 15 : 12, active ? Color.WHITE : MUTED));
+        if (!value.isEmpty()) {
+            TextView name = bodyText(value, 16, active ? Color.WHITE : TEXT);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
+            labels.addView(name);
+        }
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(bodyText("▾", 18, ACCENT));
+        row.setOnClickListener(click);
+        row.setFocusable(true);
+        return row;
+    }
+
+    private void selectLocalCategory(Song toSave) {
+        List<String> names = new ArrayList<>(categories.keySet());
+        names.add(0, tr("All"));
+        AlertDialog.Builder picker = new AlertDialog.Builder(this).setTitle(tr("Category Local"))
+                .setSingleChoiceItems(names.toArray(new String[0]),
+                        cloudPlaylist != null ? -1 : localCategory.isEmpty() ? 0 : names.indexOf(localCategory),
+                        (dialog, index) -> {
+                            dialog.dismiss();
+                            String category = index == 0 ? "" : names.get(index);
+                            if (toSave != null) {
+                                saveLocalSong(toSave, category);
+                            } else {
+                                localCategory = category;
+                                cloudPlaylist = null;
+                                renderPlaylistScreen();
+                            }
+                        })
+                .setNegativeButton(android.R.string.cancel, null);
+        if (toSave != null) picker.setNeutralButton(tr("Add Category"), (d, w) -> categoryDialog(toSave, false));
+        picker.show();
+    }
+
+    private void categoryDialog(Song initialSong, boolean rename) {
+        CloudPlaylist cloud = rename ? cloudPlaylist : null;
+        EditText input = profileInput(cloud == null ? "Category name" : "Playlist name", InputType.TYPE_CLASS_TEXT);
+        input.setMinHeight(dp(48));
+        if (rename) {
+            input.setText(cloud == null ? localCategory : cloud.name);
+            input.selectAll();
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(rename ? tr("Rename") : tr("Add Category"))
+                .setView(input).setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                input.setError(cloud == null ? tr("Enter a category name.") : tr("Enter a playlist name."));
+                return;
+            }
+            if (cloud != null) {
+                dialog.dismiss();
+                if (name.equals(cloud.name)) return;
+                AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+                repository.renameCloudPlaylist(cloud.id, name, sessionResult(pending, () -> selectCloudPlaylist(null), result -> {
+                    cloud.name = name;
+                    renderPlaylistScreen();
+                }));
+                return;
+            }
+            if ("All".equalsIgnoreCase(name) || tr("All").equalsIgnoreCase(name)
+                    || categories.keySet().stream().anyMatch(key -> (!rename || !key.equals(localCategory))
+                            && name.equalsIgnoreCase(key))) {
+                input.setError(tr("This category already exists."));
+                return;
+            }
+            if (rename) {
+                Map<String, PlaylistManager> renamed = new LinkedHashMap<>();
+                for (Map.Entry<String, PlaylistManager> entry : categories.entrySet()) {
+                    renamed.put(entry.getKey().equals(localCategory) ? name : entry.getKey(), entry.getValue());
+                }
+                categories.clear();
+                categories.putAll(renamed);
+            } else {
+                categories.put(name, new PlaylistManager());
+            }
+            dialog.dismiss();
+            if (initialSong != null) {
+                saveLocalSong(initialSong, name);
+            } else {
+                persistLocalPlaylist();
+                localCategory = name;
+                cloudPlaylist = null;
+                renderPlaylistScreen();
+            }
+        });
+    }
+
+    private void confirmPlaylistDeletion() {
+        CloudPlaylist cloud = cloudPlaylist;
+        String category = localCategory;
+        if (cloud == null && category.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle(cloud == null ? tr("Delete category?") : tr("Delete cloud playlist?"))
+                .setMessage((cloud == null ? category : cloud.name) + "\n\n" + (cloud == null
+                        ? tr("Songs will remain in All.") : tr("This playlist will be deleted from your account.")))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(tr("Delete"), (dialog, which) -> {
+                    if (cloud == null) {
+                        if (categories.remove(category) == playlistManager) {
+                            stopAndHidePlayer();
+                            playlistManager = localPlaylist;
+                        }
+                        localCategory = "";
+                        persistLocalPlaylist();
+                        renderPlaylistScreen();
+                        return;
+                    }
+                    AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+                    repository.deleteCloudPlaylist(cloud.id, sessionResult(pending, () -> selectCloudPlaylist(null), result -> {
+                        if (playingCloudId == cloud.id) {
+                            stopAndHidePlayer();
+                            playlistManager = localPlaylist;
+                        }
+                        cloudPlaylist = null;
+                        renderPlaylistScreen();
+                    }));
+                }).show();
+    }
+
+    private void movePlaylistSong(int first) {
+        PlaylistManager selected = selectedPlaylist();
+        if (first < 0 || first + 1 >= selected.playlistItems().size()) return;
+        CloudPlaylist cloud = cloudPlaylist;
+        int scrollY = mainScrollView.getScrollY();
+        Runnable applyMove = () -> {
+            selected.moveDown(first);
+            if (cloud == null) {
+                persistLocalPlaylist();
+            } else if (playingCloudId == cloud.id && playlistManager != selected
+                    && currentPlayingSong != null && selected.indexOf(currentPlayingSong.id) >= 0) {
+                playlistManager = selected;
+                selected.setCurrentIndex(selected.indexOf(currentPlayingSong.id));
+            }
+            if (playlistManager == selected) syncEditedQueue();
+            renderPlaylistScreen();
+            mainScrollView.post(() -> mainScrollView.scrollTo(0, scrollY));
+        };
+        if (cloud == null) {
+            applyMove.run();
+        } else if (accountLoggedIn) {
+            AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+            repository.moveCloudSong(cloud, first, sessionResult(pending, () -> selectCloudPlaylist(null), result -> applyMove.run()));
+        }
+    }
+
+    private void confirmCloudSongRemoval(CloudPlaylist cloud, Song song) {
+        new AlertDialog.Builder(this).setTitle(tr("Remove song from playlist?"))
+                .setMessage(cloud.name + "\n" + song.name)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(tr("Remove"), (dialog, which) -> {
+                    AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+                    repository.removeCloudSong(cloud, song, sessionResult(pending, () -> selectCloudPlaylist(null), result -> {
+                        cloud.tracks.removeAt(cloud.tracks.indexOf(song.id));
+                        cloud.legacyPaths.remove(song.id);
+                        if (playingCloudId == cloud.id) {
+                            // Reopening the same playlist may have loaded a newer copy.
+                            if (playlistManager != cloud.tracks) playlistManager.removeAt(playlistManager.indexOf(song.id));
+                            syncEditedQueue();
+                        }
+                        renderPlaylistScreen();
+                    }));
+                }).show();
+    }
+
+    private void assignCategories(Song song) {
+        if (categories.isEmpty()) {
+            categoryDialog(song, false);
+            return;
+        }
+        String[] names = categories.keySet().toArray(new String[0]);
+        boolean[] checked = new boolean[names.length];
+        for (int i = 0; i < names.length; i++) {
+            checked[i] = categories.get(names[i]).indexOf(song.id) >= 0;
+        }
+        new AlertDialog.Builder(this).setTitle(tr("Category Local") + " · " + song.name)
+                .setMultiChoiceItems(names, checked, (dialog, index, value) -> checked[index] = value)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    for (int i = 0; i < names.length; i++) {
+                        PlaylistManager category = categories.get(names[i]);
+                        if (checked[i]) category.add(song);
+                        else category.removeAt(category.indexOf(song.id));
+                    }
+                    persistLocalPlaylist();
+                    if (categories.containsValue(playlistManager)) syncEditedQueue();
+                    if (!showingDetail && "Playlist".equals(lastHeading)) renderPlaylistScreen();
+                }).show();
+    }
+
+    private MusicRepository.SessionCallback sessionResult(Dialog pending, Runnable retry, Consumer<JSONObject> success) {
+        return (result, expired, error) -> runOnUiThread(() -> {
+            if (!pending.isShowing() || isFinishing() || isDestroyed()) return;
+            pending.dismiss();
+            if (expired) {
+                clearAccount();
+                showProfileDialog(false, retry);
+            } else if (result == null) {
+                Toast.makeText(this, error.isEmpty() ? tr("Request failed. Please try again.") : error, Toast.LENGTH_LONG).show();
+            } else {
+                success.accept(result);
+            }
+        });
+    }
+
+    private void createCloudPlaylist(Song song) {
+        EditText input = profileInput("Playlist name", InputType.TYPE_CLASS_TEXT);
+        input.setMinHeight(dp(48));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(tr("New playlist")).setView(input)
+                .setPositiveButton(android.R.string.ok, null).setNegativeButton(android.R.string.cancel, null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                input.setError(tr("Enter a playlist name."));
+                return;
+            }
+            dialog.dismiss();
+            AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+            repository.createCloudPlaylist(name, sessionResult(pending, () -> selectCloudPlaylist(song), result -> {
+                JSONObject item = result.optJSONObject("playlist");
+                if (item != null) saveCloudSong(new CloudPlaylist(item), song);
+                else Toast.makeText(this, tr("Request failed. Please try again."), Toast.LENGTH_LONG).show();
+            }));
+        });
+    }
+
+    private void saveCloudSong(CloudPlaylist target, Song song) {
+        AlertDialog pending = new AlertDialog.Builder(this).setMessage(tr("Saving...")).setCancelable(false).show();
+        repository.saveCloudSong(target.id, song, sessionResult(pending, () -> selectCloudPlaylist(song), result -> {
+            if (cloudPlaylist != null && cloudPlaylist.id == target.id && cloudPlaylist.tracks.add(song)) {
+                if (playlistManager == cloudPlaylist.tracks) syncEditedQueue();
+                if (!showingDetail && "Playlist".equals(lastHeading)) renderPlaylistScreen();
+            }
+            Toast.makeText(this, result.optString("message", tr("Song saved to playlist.")), Toast.LENGTH_SHORT).show();
+        }));
+    }
+
+    private void selectCloudPlaylist(Song toSave) {
+        if (!accountLoggedIn) {
+            showProfileDialog(false, () -> selectCloudPlaylist(toSave));
+            return;
+        }
+        AlertDialog loading = new AlertDialog.Builder(this).setTitle(tr("Cloud Playlist"))
+                .setMessage(tr("Loading cloud playlists..."))
+                .setNegativeButton(android.R.string.cancel, null).show();
+        repository.loadCloudPlaylists(new MusicRepository.CloudPlaylistCallback() {
+            @Override
+            public void onPlaylists(List<CloudPlaylist> playlists) {
+                runOnUiThread(() -> {
+                    if (!loading.isShowing() || isFinishing() || isDestroyed()) return;
+                    loading.dismiss();
+                    if (playlists.isEmpty() && toSave != null) {
+                        createCloudPlaylist(toSave);
+                        return;
+                    }
+                    if (playlists.isEmpty()) {
+                        Toast.makeText(MainActivity.this, tr("No cloud playlists yet."), Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String[] names = new String[playlists.size()];
+                    int checked = -1;
+                    for (int i = 0; i < names.length; i++) {
+                        CloudPlaylist item = playlists.get(i);
+                        names[i] = (item.name.isEmpty() ? tr("Playlist") : item.name) + " (" + item.songCount + ")";
+                        if (cloudPlaylist != null && cloudPlaylist.id == item.id) checked = i;
+                    }
+                    AlertDialog.Builder picker = new AlertDialog.Builder(MainActivity.this).setTitle(tr("Cloud Playlist"))
+                            .setSingleChoiceItems(names, checked, (dialog, index) -> {
+                                dialog.dismiss();
+                                if (toSave != null) {
+                                    saveCloudSong(playlists.get(index), toSave);
+                                } else {
+                                    cloudPlaylist = playlists.get(index);
+                                    renderPlaylistScreen();
+                                }
+                            }).setNegativeButton(android.R.string.cancel, null);
+                    if (toSave != null) picker.setNeutralButton(tr("New playlist"), (d, w) -> createCloudPlaylist(toSave));
+                    picker.show();
+                });
+            }
+
+            @Override
+            public void onSessionExpired() {
+                runOnUiThread(() -> {
+                    if (!loading.isShowing() || isFinishing() || isDestroyed()) return;
+                    loading.dismiss();
+                    clearAccount();
+                    showProfileDialog(false, () -> selectCloudPlaylist(toSave));
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                runOnUiThread(() -> {
+                    if (!loading.isShowing() || isFinishing() || isDestroyed()) return;
+                    loading.dismiss();
+                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
     private void renderPlaylistScreen() {
         setActiveBottomMenu("playlist");
         progressBar.setVisibility(View.GONE);
@@ -2087,7 +3282,7 @@ public class MainActivity extends Activity {
         detailSongId = "";
         lastHeading = "Playlist";
         currentSongs.clear();
-        currentSongs.addAll(playlistManager.playlistItems());
+        currentSongs.addAll(selectedPlaylist().playlistItems());
         songList.removeAllViews();
         songLoadingViews.clear();
         scrollToTop();
@@ -2096,6 +3291,37 @@ public class MainActivity extends Activity {
         back.setOnClickListener(view -> loadHome());
         songList.addView(back);
         songList.addView(heading(tr("Playlist")));
+        LinearLayout local = new LinearLayout(this);
+        local.setGravity(Gravity.CENTER_VERTICAL);
+        local.setPadding(0, 0, 0, dp(8));
+        local.addView(playlistSelector(R.drawable.category, tr("Category Local"),
+                localCategory.isEmpty() ? tr("All") : localCategory, cloudPlaylist == null,
+                view -> selectLocalCategory(null)), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout add = iconActionButton("Add Category", R.drawable.add_category);
+        add.setOnClickListener(view -> categoryDialog(null, false));
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-2, -1);
+        addParams.setMargins(dp(8), 0, 0, 0);
+        local.addView(add, addParams);
+        songList.addView(local);
+        LinearLayout.LayoutParams cloudParams = new LinearLayout.LayoutParams(-1, -2);
+        cloudParams.setMargins(0, 0, 0, dp(14));
+        songList.addView(playlistSelector(R.drawable.cloud_playlist, tr("Cloud Playlist"),
+                cloudPlaylist == null ? "" : cloudPlaylist.name, cloudPlaylist != null,
+                view -> selectCloudPlaylist(null)), cloudParams);
+
+        if (cloudPlaylist == null ? !localCategory.isEmpty() : accountLoggedIn) {
+            LinearLayout controls = new LinearLayout(this);
+            controls.setPadding(0, 0, 0, dp(14));
+            TextView rename = profileActionButton("Rename", CARD, TEXT);
+            rename.setOnClickListener(view -> categoryDialog(null, true));
+            controls.addView(rename, new LinearLayout.LayoutParams(0, dp(46), 1));
+            TextView delete = profileActionButton("Delete", CARD, Color.rgb(179, 39, 32));
+            delete.setOnClickListener(view -> confirmPlaylistDeletion());
+            LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(46), 1);
+            deleteParams.setMargins(dp(8), 0, 0, 0);
+            controls.addView(delete, deleteParams);
+            songList.addView(controls);
+        }
 
         if (currentSongs.isEmpty()) {
             TextView empty = bodyText(tr("No songs in this playlist yet."), 16, MUTED);
@@ -2140,6 +3366,8 @@ public class MainActivity extends Activity {
         detailPlayIcon = null;
         detailWaveView = null;
         detailSongId = "";
+        currentArtistDetail = artist;
+        currentGenreDetail = null;
         lastHeading = "Artists";
         currentSongs.clear();
         currentSongs.addAll(songs);
@@ -2148,23 +3376,19 @@ public class MainActivity extends Activity {
         scrollToTop();
 
         LinearLayout back = backButton("List");
-        back.setOnClickListener(view -> renderSongs("Artists", new ArrayList<>(currentSongs)));
+        back.setOnClickListener(view -> loadMenuItems("Artists", "artists", R.drawable.singer));
         songList.addView(back);
 
-        ImageView avatar = new ImageView(this);
-        avatar.setBackgroundColor(Color.rgb(255, 226, 209));
-        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(-1, dp(300));
-        avatarParams.setMargins(0, 0, 0, dp(16));
-        songList.addView(avatar, avatarParams);
-        imageLoader.load(artist.avatar, avatar);
-
-        songList.addView(heading(artist.name.isEmpty() ? tr("Artists") : artist.name));
         TagFlowLayout tags = new TagFlowLayout(this, dp(8), dp(8));
         tags.setPadding(0, dp(4), 0, dp(8));
         addTag(tags, "Songs", artist.songCount > 0 ? String.valueOf(artist.songCount) : String.valueOf(songs.size()));
         addTag(tags, "Language", artist.lang);
-        songList.addView(tags);
+        addCatalogDetailHeader(
+                artist.avatar,
+                artist.name.isEmpty() ? tr("Artists") : artist.name,
+                tags,
+                view -> shareText(artist.name, artist.url)
+        );
 
         if (!artist.description.isEmpty()) {
             songList.addView(sectionTitle("Description"));
@@ -2180,11 +3404,117 @@ public class MainActivity extends Activity {
             songList.addView(empty);
             return;
         }
-        List<View> rows = new ArrayList<>();
         for (int i = 0; i < songs.size(); i++) {
-            rows.add(songRow(songs.get(i), i));
+            songList.addView(songRow(songs.get(i), i));
         }
-        addResponsiveItems(rows);
+    }
+
+    private void loadGenreDetail(MenuListItem genre) {
+        if (genre == null || genre.id.trim().isEmpty()) {
+            Toast.makeText(this, tr("No data available for this list."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showingDetail = false;
+        showingHomeTabs = false;
+        detailBackToPlaylist = false;
+        currentListHasHomeBack = true;
+        progressBar.setVisibility(View.VISIBLE);
+        showListLoading("Loading genre...");
+        repository.loadFilteredSongs("genre_songs", genre.id, currentLang, new MusicRepository.Callback() {
+            @Override
+            public void onSongs(List<Song> songs) {
+                runOnUiThread(() -> renderGenreDetail(genre, songs));
+            }
+
+            @Override
+            public void onError(String message) {
+                runOnUiThread(() -> showError(message));
+            }
+        });
+    }
+
+    private void renderGenreDetail(MenuListItem genre, List<Song> songs) {
+        progressBar.setVisibility(View.GONE);
+        showingDetail = true;
+        showingHomeTabs = false;
+        detailBackToPlaylist = false;
+        currentListHasHomeBack = false;
+        detailPlayIcon = null;
+        detailWaveView = null;
+        detailSongId = "";
+        currentArtistDetail = null;
+        currentGenreDetail = genre;
+        lastHeading = "Genres";
+        currentSongs.clear();
+        currentSongs.addAll(songs);
+        songList.removeAllViews();
+        songLoadingViews.clear();
+        scrollToTop();
+
+        LinearLayout back = backButton("List");
+        back.setOnClickListener(view -> loadMenuItems("Genres", "genres", R.drawable.genre));
+        songList.addView(back);
+
+        TagFlowLayout tags = new TagFlowLayout(this, dp(8), dp(8));
+        tags.setPadding(0, dp(4), 0, dp(8));
+        addTag(tags, "Genre", genre.id);
+        addTag(tags, "Songs", String.valueOf(genre.songCount > 0 ? genre.songCount : songs.size()));
+        addCatalogDetailHeader(genre.avatar, genre.title, tags, view -> shareText(genre.title, genre.url));
+
+        if (!genre.description.isEmpty()) {
+            songList.addView(sectionTitle("Description"));
+            TextView description = bodyText(genre.description.replace("\\n", "\n"), 15, MUTED);
+            description.setLineSpacing(dp(3), 1.0f);
+            songList.addView(description);
+        }
+
+        songList.addView(sectionTitle("Genre songs"));
+        if (songs.isEmpty()) {
+            TextView empty = bodyText(tr("No playable songs found."), 16, MUTED);
+            empty.setPadding(dp(8), dp(18), dp(8), dp(24));
+            songList.addView(empty);
+            return;
+        }
+        for (int i = 0; i < songs.size(); i++) {
+            songList.addView(songRow(songs.get(i), i));
+        }
+    }
+
+    private void addCatalogDetailHeader(String avatarUrl, String title, TagFlowLayout tags, View.OnClickListener shareListener) {
+        ImageView avatar = new ImageView(this);
+        avatar.setBackgroundColor(Color.rgb(255, 226, 209));
+        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+
+        LinearLayout detailColumn = new LinearLayout(this);
+        detailColumn.setOrientation(LinearLayout.VERTICAL);
+        detailColumn.addView(heading(title));
+        detailColumn.addView(tags);
+
+        LinearLayout share = iconActionButton("Share", R.drawable.share);
+        share.setOnClickListener(shareListener);
+        LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(-1, dp(48));
+        shareParams.setMargins(0, dp(8), 0, 0);
+        detailColumn.addView(share, shareParams);
+
+        if (isLandscapeLayout()) {
+            LinearLayout headerRow = new LinearLayout(this);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+            rowParams.setMargins(0, 0, 0, dp(16));
+            songList.addView(headerRow, rowParams);
+
+            LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(0, dp(300), 1);
+            avatarParams.setMargins(0, 0, dp(18), 0);
+            headerRow.addView(avatar, avatarParams);
+            headerRow.addView(detailColumn, new LinearLayout.LayoutParams(0, -2, 1));
+        } else {
+            LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(-1, dp(300));
+            avatarParams.setMargins(0, 0, 0, dp(16));
+            songList.addView(avatar, avatarParams);
+            songList.addView(detailColumn);
+        }
+        imageLoader.load(avatarUrl, avatar);
     }
 
     private View playlistRow(Song song, int index) {
@@ -2219,35 +3549,50 @@ public class MainActivity extends Activity {
         actions.setGravity(Gravity.CENTER_VERTICAL);
         meta.addView(actions);
 
-        actions.addView(smallIconButton(R.drawable.up_arrow, view -> {
-            if (playlistManager.moveUp(index)) {
-                persistLocalPlaylist();
-            }
-            renderPlaylistScreen();
-        }));
-        actions.addView(smallIconButton(R.drawable.down_arrow, view -> {
-            if (playlistManager.moveDown(index)) {
-                persistLocalPlaylist();
-            }
-            renderPlaylistScreen();
-        }));
+        PlaylistManager selected = selectedPlaylist();
+        if (cloudPlaylist == null || accountLoggedIn) {
+            ImageButton up = smallIconButton(R.drawable.up_arrow, view -> movePlaylistSong(index - 1));
+            ImageButton down = smallIconButton(R.drawable.down_arrow, view -> movePlaylistSong(index));
+            up.setContentDescription(tr("Move up"));
+            down.setContentDescription(tr("Move down"));
+            up.setEnabled(index > 0);
+            down.setEnabled(index + 1 < currentSongs.size());
+            up.setAlpha(up.isEnabled() ? 1f : 0.35f);
+            down.setAlpha(down.isEnabled() ? 1f : 0.35f);
+            actions.addView(up);
+            actions.addView(down);
+        }
+        if (cloudPlaylist == null) {
+            ImageButton assign = smallIconButton(R.drawable.category, view -> assignCategories(song));
+            assign.setContentDescription(tr("Category Local"));
+            actions.addView(assign);
+            actions.addView(smallIconButton(R.drawable.delete, view -> {
+                boolean affectsQueue = selected == playlistManager || (selected == localPlaylist
+                        && categories.containsValue(playlistManager) && playlistManager.indexOf(song.id) >= 0);
+                if (selected.removeAt(index)) {
+                    if (selected == localPlaylist) {
+                        for (PlaylistManager category : categories.values()) {
+                            category.removeAt(category.indexOf(song.id));
+                        }
+                        removeOfflineSong(song);
+                    }
+                    persistLocalPlaylist();
+                    if (affectsQueue) syncEditedQueue();
+                }
+                updatePlaylistButtons();
+                renderPlaylistScreen();
+            }));
+        } else if (accountLoggedIn) {
+            CloudPlaylist cloud = cloudPlaylist;
+            ImageButton remove = smallIconButton(R.drawable.delete, view -> confirmCloudSongRemoval(cloud, song));
+            remove.setContentDescription(tr("Remove song from playlist?") + " " + song.name);
+            actions.addView(remove);
+        }
         actions.addView(smallIconButton(R.drawable.info, view -> {
             detailBackToPlaylist = true;
             showSongDetail(song, index);
         }));
-        actions.addView(smallIconButton(R.drawable.delete, view -> {
-            if (playlistManager.removeAt(index)) {
-                persistLocalPlaylist();
-                removeOfflineSong(song);
-            }
-            updatePlaylistButtons();
-            renderPlaylistScreen();
-        }));
-
-        row.setOnClickListener(view -> {
-            playlistManager.setCurrentIndex(index);
-            playAt(index);
-        });
+        row.setOnClickListener(view -> playAt(index, selected));
         return row;
     }
 
@@ -2275,7 +3620,7 @@ public class MainActivity extends Activity {
         loading.setBackgroundColor(Color.argb(122, 16, 11, 9));
         loading.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         loading.setPadding(dp(18), dp(18), dp(18), dp(18));
-        loading.setVisibility(song.id.equals(loadingSongId) ? View.VISIBLE : View.GONE);
+        loading.setVisibility(isSongLoading(song.id) ? View.VISIBLE : View.GONE);
         coverFrame.addView(loading, new FrameLayout.LayoutParams(-1, -1));
         registerSongLoadingView(song.id, loading);
 
@@ -2332,8 +3677,16 @@ public class MainActivity extends Activity {
 
     private void setLoadingSong(String songId) {
         loadingSongId = songId == null ? "" : songId;
+        refreshSongLoadingViews();
+    }
+
+    private boolean isSongLoading(String songId) {
+        return songId != null && (songId.equals(loadingSongId) || songId.equals(pendingSongDetailId));
+    }
+
+    private void refreshSongLoadingViews() {
         for (Map.Entry<String, List<ImageView>> entry : songLoadingViews.entrySet()) {
-            int visibility = entry.getKey().equals(loadingSongId) ? View.VISIBLE : View.GONE;
+            int visibility = isSongLoading(entry.getKey()) ? View.VISIBLE : View.GONE;
             for (ImageView view : entry.getValue()) {
                 view.setVisibility(visibility);
             }
@@ -2341,7 +3694,61 @@ public class MainActivity extends Activity {
     }
 
     private void showSongDetail(Song song, int index) {
+        if (song.isLocal()) {
+            renderSongDetail(song, index);
+            return;
+        }
+        Song cached = songDetails.get(song.id);
+        if (cached != null) {
+            renderSongDetail(cached, index);
+            return;
+        }
+        if (song.id.equals(pendingSongDetailId)) {
+            return;
+        }
+        pendingSongDetailId = song.id;
+        refreshSongLoadingViews();
+        progressBar.setVisibility(View.VISIBLE);
+        repository.loadSong(song.id, new MusicRepository.SongCallback() {
+            @Override
+            public void onSong(Song detailedSong) {
+                runOnUiThread(() -> {
+                    songDetails.put(detailedSong.id, detailedSong);
+                    if (!detailedSong.id.equals(pendingSongDetailId)) {
+                        return;
+                    }
+                    pendingSongDetailId = "";
+                    refreshSongLoadingViews();
+                    progressBar.setVisibility(View.GONE);
+                    int currentIndex = findSongIndex(detailedSong.id);
+                    if (currentIndex >= 0) {
+                        currentSongs.set(currentIndex, detailedSong);
+                    } else {
+                        currentIndex = index;
+                    }
+                    renderSongDetail(detailedSong, currentIndex);
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                runOnUiThread(() -> {
+                    if (!song.id.equals(pendingSongDetailId)) {
+                        return;
+                    }
+                    pendingSongDetailId = "";
+                    refreshSongLoadingViews();
+                    progressBar.setVisibility(View.GONE);
+                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void renderSongDetail(Song song, int index) {
         showingDetail = true;
+        currentArtistDetail = null;
+        currentGenreDetail = null;
         progressBar.setVisibility(View.GONE);
         songList.removeAllViews();
         scrollToTop();
@@ -2423,17 +3830,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(0, dp(48), 1);
         shareParams.setMargins(dp(10), 0, 0, 0);
         actions.addView(share, shareParams);
-        share.setOnClickListener(view -> {
-            if (!song.url.isEmpty()) {
-                shareSong(song);
-            }
-        });
+        share.setOnClickListener(view -> shareSong(song));
 
-        LinearLayout export = iconActionButton("Export MP3", android.R.drawable.stat_sys_download_done);
-        LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(-1, dp(48));
-        exportParams.setMargins(0, 0, 0, landscape ? 0 : dp(16));
-        detailColumn.addView(export, exportParams);
-        export.setOnClickListener(view -> monetizationManager.runAfterRewarded(() -> startMp3Export(song)));
+        if (!song.isLocal()) {
+            LinearLayout export = iconActionButton("Export MP3", android.R.drawable.stat_sys_download_done);
+            LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(-1, dp(48));
+            exportParams.setMargins(0, 0, 0, landscape ? 0 : dp(16));
+            detailColumn.addView(export, exportParams);
+            export.setOnClickListener(view -> monetizationManager.runAfterRewarded(() -> startMp3Export(song)));
+        }
 
         if (!song.lyrics.trim().isEmpty()) {
             songList.addView(sectionTitle("Lyrics"));
@@ -2715,17 +4120,25 @@ public class MainActivity extends Activity {
     }
 
     private void playAt(int index) {
+        playAt(index, detailBackToPlaylist ? selectedPlaylist() : null);
+    }
+
+    private void playAt(int index, PlaylistManager source) {
         if (controller == null || index < 0 || index >= currentSongs.size()) {
             return;
         }
         Song song = currentSongs.get(index);
+        int sourceCloudId = cloudPlaylist != null && source == cloudPlaylist.tracks ? cloudPlaylist.id : 0;
         monetizationManager.runAfterInterstitial(() -> {
-            int playlistIndex = playlistManager.indexOf(song.id);
-            if (playlistManager.isPlaylistActive() && playlistIndex >= 0) {
-                playlistManager.setCurrentIndex(playlistIndex);
+            PlaylistManager target = source == null ? localPlaylist : source;
+            int playlistIndex = target.indexOf(song.id);
+            if (playlistIndex >= 0 && (source != null || (target == playlistManager && target.isPlaylistActive()))) {
+                target.setCurrentIndex(playlistIndex);
             } else {
-                playlistManager.setSingle(song);
+                target.setSingle(song);
             }
+            playingCloudId = sourceCloudId;
+            playlistManager = target;
             playPlaylistCurrent();
         });
     }
@@ -2776,13 +4189,27 @@ public class MainActivity extends Activity {
             JSONArray savedSongs = new JSONArray(appPrefs.getString(PREF_LOCAL_PLAYLIST, "[]"));
             for (int i = 0; i < savedSongs.length(); i++) {
                 if (savedSongs.optJSONObject(i) != null) {
-                    playlistManager.add(new Song(savedSongs.optJSONObject(i)));
+                    localPlaylist.add(new Song(savedSongs.optJSONObject(i)));
                 }
             }
         } catch (Exception ignored) {
-            playlistManager.clear();
+            localPlaylist.clear();
         }
-        for (Song song : playlistManager.playlistItems()) {
+        try {
+            JSONArray saved = new JSONArray(appPrefs.getString("playlist_categories", "[]"));
+            Map<String, Song> songsById = new HashMap<>();
+            for (Song song : localPlaylist.playlistItems()) songsById.put(song.id, song);
+            for (int i = 0; i < saved.length(); i++) {
+                JSONArray entry = saved.optJSONArray(i);
+                if (entry == null || entry.optString(0).isEmpty()) continue;
+                PlaylistManager category = new PlaylistManager();
+                for (int j = 1; j < entry.length(); j++) category.add(songsById.get(entry.optString(j)));
+                categories.put(entry.optString(0), category);
+            }
+        } catch (org.json.JSONException ignored) {
+            categories.clear();
+        }
+        for (Song song : localPlaylist.playlistItems()) {
             imageLoader.prefetch(song.avatar);
             ensureOfflineDownload(song);
         }
@@ -2790,10 +4217,17 @@ public class MainActivity extends Activity {
 
     private void persistLocalPlaylist() {
         JSONArray songs = new JSONArray();
-        for (Song song : playlistManager.playlistItems()) {
+        for (Song song : localPlaylist.playlistItems()) {
             songs.put(song.toJson());
         }
-        appPrefs.edit().putString(PREF_LOCAL_PLAYLIST, songs.toString()).apply();
+        JSONArray saved = new JSONArray();
+        for (Map.Entry<String, PlaylistManager> category : categories.entrySet()) {
+            JSONArray entry = new JSONArray().put(category.getKey());
+            for (Song song : category.getValue().playlistItems()) entry.put(song.id);
+            saved.put(entry);
+        }
+        appPrefs.edit().putString(PREF_LOCAL_PLAYLIST, songs.toString())
+                .putString("playlist_categories", saved.toString()).apply();
     }
 
     private String offlineFileName(Song song) {
@@ -2839,6 +4273,9 @@ public class MainActivity extends Activity {
     private boolean ensureOfflineDownload(Song song) {
         if (song == null || !song.canPlay() || downloadManager == null) {
             return false;
+        }
+        if (song.isLocal()) {
+            return true;
         }
         File file = offlineFile(song);
         if (file == null) {
@@ -2928,44 +4365,57 @@ public class MainActivity extends Activity {
             Toast.makeText(this, tr("This song has no playable audio file."), Toast.LENGTH_SHORT).show();
             return;
         }
-        boolean currentAdded = false;
-        if (currentPlayingSong != null && !currentPlayingSong.id.equals(song.id)
-                && playlistManager.indexOf(currentPlayingSong.id) < 0) {
-            currentAdded = playlistManager.add(currentPlayingSong);
+        boolean canShare = accountLoggedIn && ("https".equalsIgnoreCase(Uri.parse(song.mp3).getScheme())
+                || "http".equalsIgnoreCase(Uri.parse(song.mp3).getScheme()));
+        if (!canShare) {
+            selectLocalCategory(song);
+            return;
         }
-        boolean added = playlistManager.add(song);
-        if (currentAdded) {
-            imageLoader.prefetch(currentPlayingSong.avatar);
-            ensureOfflineDownload(currentPlayingSong);
-        }
-        imageLoader.prefetch(song.avatar);
-        boolean offlineReady = ensureOfflineDownload(song);
-        if (currentAdded || added) {
+        new AlertDialog.Builder(this).setTitle(tr("Save to playlist"))
+                .setItems(new String[]{tr("Category Local"), tr("Cloud Playlist")}, (dialog, index) -> {
+                    if (index == 0) selectLocalCategory(song);
+                    else selectCloudPlaylist(song);
+                }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void saveLocalSong(Song song, String categoryName) {
+        boolean added = localPlaylist.add(song);
+        PlaylistManager category = categories.get(categoryName);
+        boolean assigned = category != null && category.add(song);
+        if (added || assigned) {
             persistLocalPlaylist();
+            imageLoader.prefetch(song.avatar);
+            ensureOfflineDownload(song);
+            if (assigned && category == playlistManager) syncEditedQueue();
+            if (!showingDetail && "Playlist".equals(lastHeading)) renderPlaylistScreen();
         }
+        Toast.makeText(this, added || assigned ? tr("Song saved to playlist.")
+                : tr("Song is already in the playlist."), Toast.LENGTH_SHORT).show();
+        if (playlistManager != localPlaylist) return;
         int currentIndex = playlistManager.indexOf(currentPlayingSong == null ? song.id : currentPlayingSong.id);
         if (currentIndex >= 0) {
             boolean queueNeedsSync = added || !playlistManager.isPlaylistActive()
                     || (controller != null && controller.getMediaItemCount() != playlistManager.playlistItems().size());
             playlistManager.setCurrentIndex(currentIndex);
-            if (queueNeedsSync && controller != null && controller.getCurrentMediaItem() != null) {
-                long currentPosition = Math.max(0L, controller.getCurrentPosition());
-                boolean playWhenReady = controller.getPlayWhenReady();
-                controller.setMediaItems(buildPlaylistMediaItems(), currentIndex, currentPosition);
-                applyLoopModeToController();
-                controller.prepare();
-                if (playWhenReady) {
-                    controller.play();
-                } else {
-                    controller.pause();
-                }
-            }
+            if (queueNeedsSync) syncEditedQueue();
         }
         updatePlaylistButtons();
-        String message = added
-                ? (offlineReady ? "Added to playlist. Saving for offline playback." : "Added to playlist, but offline download could not start.")
-                : "Song is already in the playlist.";
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private void syncEditedQueue() {
+        if (controller == null || controller.getCurrentMediaItem() == null) return;
+        if (!playlistManager.isPlaylistActive()) {
+            if (playlistManager.playlistItems().isEmpty() && playlistManager.current() == null) stopAndHidePlayer();
+            return;
+        }
+        int index = playlistManager.indexOf(controller.getCurrentMediaItem().mediaId);
+        long position = index < 0 ? 0L : Math.max(0L, controller.getCurrentPosition());
+        if (index < 0) index = playlistManager.currentIndex();
+        playlistManager.setCurrentIndex(index);
+        controller.setMediaItems(buildPlaylistMediaItems(), index, position);
+        applyLoopModeToController();
+        controller.prepare();
+        updatePlaylistButtons();
     }
 
     private void playNextFromPlaylist() {
@@ -3042,6 +4492,7 @@ public class MainActivity extends Activity {
             playbackTimeView.setText("00:00 / 00:00");
         }
         playerBar.setVisibility(View.GONE);
+        playingCloudId = 0;
         playlistManager.setSingle(null);
         updateNowPlaying(null);
         detailSongId = "";
@@ -3059,7 +4510,7 @@ public class MainActivity extends Activity {
             currentSongs.add(0, currentPlayingSong);
             index = 0;
         }
-        detailBackToPlaylist = false;
+        detailBackToPlaylist = "Playlist".equals(lastHeading);
         showSongDetail(currentPlayingSong, index);
     }
 
@@ -3074,10 +4525,24 @@ public class MainActivity extends Activity {
 
     private void shareSong(Song song) {
         Intent shareIntent = new Intent(Intent.ACTION_SEND);
-        shareIntent.setType("text/plain");
-        shareIntent.putExtra(Intent.EXTRA_SUBJECT, song.name);
-        shareIntent.putExtra(Intent.EXTRA_TEXT, song.name + "\n" + song.url);
+        if (song.isLocal()) {
+            shareIntent.setType("audio/*");
+            shareIntent.putExtra(Intent.EXTRA_STREAM, Uri.parse(song.mp3));
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } else {
+            shareIntent.setType("text/plain");
+            shareIntent.putExtra(Intent.EXTRA_SUBJECT, song.name);
+            shareIntent.putExtra(Intent.EXTRA_TEXT, song.name + "\n" + song.url);
+        }
         startActivity(Intent.createChooser(shareIntent, "Share"));
+    }
+
+    private void shareText(String title, String url) {
+        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+        shareIntent.setType("text/plain");
+        shareIntent.putExtra(Intent.EXTRA_SUBJECT, title);
+        shareIntent.putExtra(Intent.EXTRA_TEXT, title + (url == null || url.isEmpty() ? "" : "\n" + url));
+        startActivity(Intent.createChooser(shareIntent, tr("Share")));
     }
 
     private void startMp3Export(Song song) {
@@ -3231,13 +4696,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    void shareApp() {
+        shareText(tr("Heartbeat Music"), PLAY_URL);
+    }
+
     private void openStoreRating() {
-        String packageId = "com.carrotstore.heartbeatmusic";
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + packageId)));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + PLAY_PACKAGE)));
         } catch (ActivityNotFoundException e) {
-            startActivity(new Intent(Intent.ACTION_VIEW,
-                    Uri.parse("https://play.google.com/store/apps/details?id=" + packageId)));
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PLAY_URL)));
         }
     }
 
@@ -3290,6 +4757,10 @@ public class MainActivity extends Activity {
         if (showingDetail) {
             if (detailBackToPlaylist) {
                 renderPlaylistScreen();
+            } else if (currentArtistDetail != null) {
+                loadMenuItems("Artists", "artists", R.drawable.singer);
+            } else if (currentGenreDetail != null) {
+                loadMenuItems("Genres", "genres", R.drawable.genre);
             } else if (showingHomeTabs) {
                 renderHomeTabs(currentHomeTab);
             } else {
@@ -3303,11 +4774,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == AVATAR_CAMERA || requestCode == AVATAR_PICKER) {
+            if (profileMedia != null) profileMedia.receivePhoto(requestCode, resultCode, data);
+            return;
+        }
         if (requestCode == EXPORT_MP3_REQUEST) {
             Song song = pendingExportSong;
             pendingExportSong = null;
             if (resultCode == RESULT_OK && data != null && data.getData() != null && song != null) {
                 exportMp3(song, data.getData());
+            }
+            return;
+        }
+        if (requestCode == ADD_DEVICE_AUDIO_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                addSelectedDeviceAudio(data);
             }
             return;
         }
@@ -3328,7 +4809,34 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PROFILE_LOCATION) {
+            if (profileMedia != null && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                profileMedia.requestLocation();
+            } else if (profileMedia != null) {
+                Toast.makeText(this, tr("Location permission was not granted."), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (requestCode != AUDIO_PERMISSION_REQUEST) {
+            return;
+        }
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            loadDeviceSongs(true);
+        } else {
+            currentHomeTab = "device";
+            deviceLoading = false;
+            deviceScanStarted = false;
+            rebuildDeviceSongs();
+            renderHomeTabs("device");
+            Toast.makeText(this, tr("Audio permission is required to browse device music."), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
+        if (profileMedia != null) profileMedia.close();
         cancelSleepTimerRunnableOnly();
         playbackPositionHandler.removeCallbacks(playbackPositionRunnable);
         monetizationManager.destroy();
